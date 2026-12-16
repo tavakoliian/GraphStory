@@ -6,6 +6,14 @@ import {
   loadProjectFromFileList,
   type FolderReadProgress,
 } from './utils/projectFolderReader';
+import {
+  createInitialProviderDrafts,
+  getActiveModelDisplayLabel,
+  saveProviderDrafts,
+  type AiProviderId,
+  type ProviderModelOption,
+  type StoredProviderDrafts,
+} from './utils/aiProviderSettings';
 import type { ReasoningLevel } from './utils/reasoningPlans';
 import {
   INITIAL_AI_PROGRESS,
@@ -27,6 +35,7 @@ import {
   type ThemeMode,
 } from './utils/theme';
 import { TopBar, type StudioTab } from './components/TopBar';
+import { ModelSettingsModal } from './components/ModelSettingsModal';
 import { ProjectOpener } from './components/ProjectOpener';
 import { OverviewStoryPlayer } from './components/OverviewStoryPlayer';
 import { FeatureWalkthroughStudio } from './components/FeatureWalkthroughStudio';
@@ -44,6 +53,15 @@ export default function App() {
   const [aiProgress, setAiProgress] = useState<AiAnalysisProgressState>(INITIAL_AI_PROGRESS);
   const [voice, setVoice] = useState<VoiceOption>('Kore');
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [providerDrafts, setProviderDrafts] = useState<StoredProviderDrafts>(() =>
+    createInitialProviderDrafts()
+  );
+  const [verifiedModelsByProvider, setVerifiedModelsByProvider] = useState<
+    Partial<Record<AiProviderId, ProviderModelOption[]>>
+  >({});
+
+  const activeProviderConfig = providerDrafts.configs[providerDrafts.activeProvider];
 
   useEffect(() => {
     applyThemeToDocument(theme);
@@ -115,6 +133,7 @@ export default function App() {
           digest,
           hasSourceCode: loaded.hasSourceCode,
           reasoningLevel: selectedLevel,
+          providerConfig: activeProviderConfig,
         },
         latestState,
         (nextState) => {
@@ -169,9 +188,11 @@ export default function App() {
         activeTab={activeTab}
         hasProject={Boolean(bundle && analysis)}
         theme={theme}
+        activeModelLabel={getActiveModelDisplayLabel(activeProviderConfig)}
         onSelectTab={setActiveTab}
         onTriggerFolderOpen={triggerFolderPicker}
         onToggleTheme={handleToggleTheme}
+        onOpenSettings={() => setIsSettingsOpen(true)}
       />
 
       {activeTab === 'opener' || !bundle || !analysis ? (
@@ -190,6 +211,7 @@ export default function App() {
           bundle={bundle}
           analysis={analysis}
           voice={voice}
+          geminiApiKey={providerDrafts.configs.gemini.apiKey}
           onChangeVoice={setVoice}
           onGoToFeatures={() => setActiveTab('walkthrough')}
         />
@@ -199,11 +221,26 @@ export default function App() {
           analysis={analysis}
           voice={voice}
           reasoningLevel={reasoningLevel}
+          providerConfig={activeProviderConfig}
+          geminiApiKey={providerDrafts.configs.gemini.apiKey}
           isDark={theme === 'dark'}
           onChangeVoice={setVoice}
           onOpenOverviewStory={() => setActiveTab('overview')}
         />
       )}
+
+      <ModelSettingsModal
+        isOpen={isSettingsOpen}
+        drafts={providerDrafts}
+        activeConfig={activeProviderConfig}
+        verifiedModelsByProvider={verifiedModelsByProvider}
+        onClose={() => setIsSettingsOpen(false)}
+        onSave={(nextDrafts, nextModels) => {
+          setProviderDrafts(nextDrafts);
+          saveProviderDrafts(nextDrafts);
+          setVerifiedModelsByProvider(nextModels);
+        }}
+      />
     </div>
   );
 }

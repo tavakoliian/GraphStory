@@ -1,5 +1,5 @@
 import React from 'react';
-import { FolderOpen, Moon, Sun } from 'lucide-react';
+import { FolderOpen, Moon, Settings, Sun } from 'lucide-react';
 import type { ThemeMode } from '../utils/theme';
 
 export type StudioTab = 'opener' | 'overview' | 'walkthrough';
@@ -8,18 +8,22 @@ interface TopBarProps {
   activeTab: StudioTab;
   hasProject: boolean;
   theme: ThemeMode;
+  activeModelLabel?: string;
   onSelectTab: (tab: StudioTab) => void;
   onTriggerFolderOpen: () => void;
   onToggleTheme: () => void;
+  onOpenSettings: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   hasProject,
   theme,
+  activeModelLabel,
   onSelectTab,
   onTriggerFolderOpen,
   onToggleTheme,
+  onOpenSettings,
 }) => {
   const isDark = theme === 'dark';
 
@@ -79,8 +83,19 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
       </nav>
 
-      {/* Zone 3: Theme toggle + primary action */}
+      {/* Zone 3: Settings + Theme toggle + primary action */}
       <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+        <button
+          type="button"
+          data-testid="settings-button"
+          onClick={onOpenSettings}
+          aria-label="تنظیمات مدل هوش مصنوعی"
+          title={activeModelLabel ? `تنظیمات مدل (${activeModelLabel})` : 'تنظیمات مدل هوش مصنوعی'}
+          className="w-10 h-10 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:focus-visible:outline-sky-400"
+        >
+          <Settings className="w-4 h-4" />
+        </button>
+
         <button
           type="button"
           data-testid="theme-toggle"

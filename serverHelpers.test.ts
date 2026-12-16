@@ -165,3 +165,82 @@ test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChap
   assert.deepEqual(snap.discoveredFeatureTitles, ['ورود و احراز هویت', 'آزمون آنلاین']);
   assert.ok(snap.percent >= 70 && snap.percent <= 97);
 });
+
+import {
+  parseProviderModelsResponse,
+  stripMarkdownJsonFences,
+  validateAndNormalizeProviderBaseUrl,
+} from './serverHelpers.ts';
+
+test('validateAndNormalizeProviderBaseUrl normalizes valid HTTPS URLs and blocks unsafe addresses', () => {
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://api.openai.com', 'openai'),
+    'https://api.openai.com/v1'
+  );
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://openrouter.ai/api/v1/', 'openai'),
+    'https://openrouter.ai/api/v1'
+  );
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://api.anthropic.com/', 'anthropic'),
+    'https://api.anthropic.com/v1'
+  );
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://api.anthropic.com/v1/', 'anthropic'),
+    'https://api.anthropic.com/v1'
+  );
+
+  assert.throws(
+    () => validateAndNormalizeProviderBaseUrl('http://api.openai.com/v1', 'openai'),
+    /https/
+  );
+  assert.throws(
+    () => validateAndNormalizeProviderBaseUrl('https://localhost:8080/v1', 'openai'),
+    /مجاز نیست/
+  );
+  assert.throws(
+    () => validateAndNormalizeProviderBaseUrl('https://169.254.169.254/latest', 'openai'),
+    /مجاز نیست/
+  );
+  assert.throws(
+    () => validateAndNormalizeProviderBaseUrl('https://user:pass@api.openai.com/v1', 'openai'),
+    /نام کاربری/
+  );
+});
+
+test('parseProviderModelsResponse parses Gemini, OpenAI, and Anthropic model payloads cleanly', () => {
+  const geminiModels = parseProviderModelsResponse('gemini', {
+    models: [
+      {
+        name: 'models/embedding-001',
+        supportedGenerationMethods: ['embedContent'],
+      },
+      {
+        name: 'models/gemini-2.5-flash',
+        displayName: 'Gemini 2.5 Flash',
+        supportedGenerationMethods: ['generateContent'],
+      },
+    ],
+  });
+  assert.deepEqual(geminiModels, [
+    { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash — Gemini 2.5 Flash' },
+  ]);
+
+  const openaiModels = parseProviderModelsResponse('openai', {
+    data: [{ id: 'text-embedding-3-small' }, { id: 'gpt-4o' }],
+  });
+  assert.equal(openaiModels[0].id, 'gpt-4o');
+
+  const anthropicModels = parseProviderModelsResponse('anthropic', {
+    data: [{ id: 'claude-sonnet-4-20250514', display_name: 'Claude Sonnet 4' }],
+  });
+  assert.deepEqual(anthropicModels, [
+    { id: 'claude-sonnet-4-20250514', label: 'claude-sonnet-4-20250514 — Claude Sonnet 4' },
+  ]);
+});
+
+test('stripMarkdownJsonFences extracts inner JSON safely', () => {
+  assert.equal(stripMarkdownJsonFences('```json\n{"ok":true}\n```'), '{"ok":true}');
+  assert.equal(stripMarkdownJsonFences('{"ok":true}'), '{"ok":true}');
+});
+

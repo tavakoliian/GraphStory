@@ -6,6 +6,7 @@ interface OverviewStoryPlayerProps {
   bundle: LoadedProjectBundle;
   analysis: ProjectAnalysisResponse;
   voice: VoiceOption;
+  geminiApiKey?: string;
   onChangeVoice: (voice: VoiceOption) => void;
   onGoToFeatures: () => void;
 }
@@ -14,6 +15,7 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
   bundle,
   analysis,
   voice,
+  geminiApiKey,
   onChangeVoice,
   onGoToFeatures,
 }) => {
@@ -61,6 +63,7 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
         body: JSON.stringify({
           text: analysis.overviewStoryScript,
           voice,
+          geminiApiKey,
           style: 'Warm, clear Persian technical documentary narrator explaining a software product',
         }),
       });

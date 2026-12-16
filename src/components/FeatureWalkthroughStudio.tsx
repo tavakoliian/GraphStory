@@ -17,6 +17,7 @@ import type {
 } from '../types/graphify';
 import { extractFeatureSubgraph } from '../utils/graphifyParser';
 import { collectFeatureSourceContext } from '../utils/projectFolderReader';
+import type { AiProviderConfig } from '../utils/aiProviderSettings';
 import type { ReasoningLevel } from '../utils/reasoningPlans';
 import { AnimatedFlowGraph } from './AnimatedFlowGraph';
 import { SynchronizedCodePanel } from './SynchronizedCodePanel';
@@ -26,6 +27,8 @@ interface FeatureWalkthroughStudioProps {
   analysis: ProjectAnalysisResponse;
   voice: VoiceOption;
   reasoningLevel: ReasoningLevel;
+  providerConfig: AiProviderConfig;
+  geminiApiKey?: string;
   isDark: boolean;
   onChangeVoice: (voice: VoiceOption) => void;
   onOpenOverviewStory: () => void;
@@ -36,6 +39,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   analysis,
   voice,
   reasoningLevel,
+  providerConfig,
+  geminiApiKey,
   isDark,
   onChangeVoice,
   onOpenOverviewStory,
@@ -156,6 +161,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             subgraphEdges,
             sourceFiles: sourceContext,
             reasoningLevel,
+            providerConfig,
           }),
         });
 
@@ -224,6 +230,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           body: JSON.stringify({
             text: step.narration,
             voice,
+            geminiApiKey,
             style: 'Clear, engaging Persian software walkthrough narrator explaining code step by step',
           }),
         });

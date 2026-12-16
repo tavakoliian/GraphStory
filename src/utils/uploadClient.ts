@@ -1,4 +1,5 @@
 import type { ProjectAnalysisResponse } from '../types/graphify';
+import type { AiProviderConfig } from './aiProviderSettings';
 import type { ReasoningLevel } from './reasoningPlans';
 import {
   INITIAL_AI_PROGRESS,
@@ -46,7 +47,12 @@ export async function measureUploadSpeedBps(): Promise<number> {
 }
 
 export function uploadProjectDigestWithProgress(
-  payloadObject: { digest: unknown; hasSourceCode: boolean; reasoningLevel: ReasoningLevel },
+  payloadObject: {
+    digest: unknown;
+    hasSourceCode: boolean;
+    reasoningLevel: ReasoningLevel;
+    providerConfig: AiProviderConfig;
+  },
   initialState: UploadProgressState,
   onUploadProgress: (next: UploadProgressState) => void,
   onAiProgress: (next: AiAnalysisProgressState) => void

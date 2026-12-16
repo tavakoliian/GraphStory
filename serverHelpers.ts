@@ -348,3 +348,184 @@ export function extractFriendlyGeminiError(
     message: `خطا در ارتباط با سرویس جمینای: ${rawMessage}`,
   };
 }
+
+export type ServerAiProviderId = "gemini" | "openai" | "anthropic";
+
+export interface NormalizedProviderModel {
+  id: string;
+  label: string;
+}
+
+function isDisallowedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "metadata.google.internal" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost")
+  ) {
+    return true;
+  }
+
+  // IPv6 private / link-local ranges
+  if (host.includes(":")) {
+    if (
+      host === "::" ||
+      host === "::1" ||
+      host.startsWith("fe80:") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd")
+    ) {
+      return true;
+    }
+  }
+
+  // IPv4 literal check
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function validateAndNormalizeProviderBaseUrl(
+  rawUrl: unknown,
+  provider: ServerAiProviderId
+): string {
+  if (provider === "gemini") {
+    return "https://generativelanguage.googleapis.com";
+  }
+
+  const fallback =
+    provider === "openai" ? "https://api.openai.com/v1" : "https://api.anthropic.com";
+  const text = typeof rawUrl === "string" && rawUrl.trim() ? rawUrl.trim() : fallback;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new Error("آدرس Base URL نامعتبر است. یک آدرس معتبر مثل https://api.openai.com/v1 وارد کنید.");
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new Error("آدرس Base URL باید امن بوده و با https:// شروع شود.");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error("آدرس Base URL نباید شامل نام کاربری یا رمز عبور باشد.");
+  }
+
+  if (isDisallowedHost(parsed.hostname)) {
+    throw new Error("آدرس Base URL مجاز نیست (شبکه‌های داخلی یا localhost مسدود هستند).");
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (provider === "openai") {
+    return cleanPath === "" ? `${parsed.origin}/v1` : `${parsed.origin}${cleanPath}`;
+  }
+
+  // Anthropic endpoints always reside under /v1
+  return cleanPath.endsWith("/v1")
+    ? `${parsed.origin}${cleanPath}`
+    : `${parsed.origin}${cleanPath}/v1`;
+}
+
+export function parseProviderModelsResponse(
+  provider: ServerAiProviderId,
+  payload: unknown
+): NormalizedProviderModel[] {
+  const seen = new Set<string>();
+  const results: NormalizedProviderModel[] = [];
+
+  if (provider === "gemini") {
+    const models = (payload as { models?: unknown[] } | null)?.models;
+    if (Array.isArray(models)) {
+      for (const item of models) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as {
+          name?: unknown;
+          displayName?: unknown;
+          supportedGenerationMethods?: unknown;
+        };
+        if (typeof rec.name !== "string") continue;
+        const methods = Array.isArray(rec.supportedGenerationMethods)
+          ? rec.supportedGenerationMethods
+          : [];
+        if (methods.length > 0 && !methods.includes("generateContent")) continue;
+
+        const id = rec.name.replace(/^models\//, "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const label =
+          typeof rec.displayName === "string" && rec.displayName.trim()
+            ? `${id} — ${rec.displayName.trim()}`
+            : id;
+        results.push({ id, label });
+      }
+    }
+    return results.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  const list = Array.isArray((payload as { data?: unknown[] } | null)?.data)
+    ? (payload as { data: unknown[] }).data
+    : Array.isArray((payload as { models?: unknown[] } | null)?.models)
+      ? (payload as { models: unknown[] }).models
+      : [];
+
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { id?: unknown; display_name?: unknown; name?: unknown };
+    const rawId =
+      typeof rec.id === "string"
+        ? rec.id
+        : typeof rec.name === "string"
+          ? rec.name
+          : "";
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const displayName =
+      typeof rec.display_name === "string" && rec.display_name.trim()
+        ? `${id} — ${rec.display_name.trim()}`
+        : id;
+    results.push({ id, label: displayName });
+  }
+
+  if (provider === "openai") {
+    const priorityRank = (id: string) => {
+      if (/^(gpt-4|gpt-5|o1|o3|o4|chatgpt)/i.test(id)) return 0;
+      if (/^(gpt-|claude-|deepseek-|gemini-)/i.test(id)) return 1;
+      return 2;
+    };
+    return results.sort(
+      (a, b) => priorityRank(a.id) - priorityRank(b.id) || a.id.localeCompare(b.id)
+    );
+  }
+
+  return results.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function stripMarkdownJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
+  if (fenced?.[1]) {
+    return fenced[1].trim();
+  }
+  return trimmed;
+}
+

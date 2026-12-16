@@ -12,6 +12,13 @@ import {
   type AiStreamPhase,
 } from "./serverHelpers.ts";
 import {
+  checkProviderAndFetchModels,
+  formatProviderRuntimeError,
+  generateFeatureWalkthroughAcrossProviders,
+  resolveProviderExecConfig,
+  streamProjectAnalysisAcrossProviders,
+} from "./serverProviders.ts";
+import {
   getReasoningPlan,
   normalizeReasoningLevel,
 } from "./src/utils/reasoningPlans.ts";
@@ -128,11 +135,53 @@ app.post(
   }
 );
 
-app.post("/api/analyze-project", async (req, res) => {
+app.post("/api/provider/check", async (req, res) => {
   try {
-    const { digest, hasSourceCode, reasoningLevel } = req.body ?? {};
+    const execConfig = resolveProviderExecConfig(req.body ?? {}, getGeminiApiKey());
+    const result = await checkProviderAndFetchModels({
+      provider: execConfig.provider,
+      apiKey: execConfig.apiKey,
+      baseUrl: execConfig.baseUrl,
+      usedServerFallbackKey: execConfig.usedServerFallbackKey,
+    });
+    res.json({
+      ok: true,
+      provider: execConfig.provider,
+      normalizedBaseUrl: execConfig.baseUrl,
+      models: result.models,
+      usedServerFallbackKey: result.usedServerFallbackKey,
+    });
+  } catch (err) {
+    const errWithCode = err as Error & { statusCode?: number };
+    const status =
+      typeof errWithCode.statusCode === "number" && errWithCode.statusCode >= 400
+        ? errWithCode.statusCode
+        : 400;
+    res.status(status).json({
+      ok: false,
+      error: err instanceof Error ? err.message : "خطا در بررسی اتصال و دریافت مدل‌ها",
+    });
+  }
+});
+
+app.post("/api/analyze-project", async (req, res) => {
+  let execProvider: "gemini" | "openai" | "anthropic" = "gemini";
+  let execApiKey: string | undefined = getGeminiApiKey();
+
+  try {
+    const { digest, hasSourceCode, reasoningLevel, providerConfig } = req.body ?? {};
     if (!digest || typeof digest !== "object") {
       res.status(400).json({ error: "اطلاعات گراف پروژه ارسال نشده است." });
+      return;
+    }
+
+    const execConfig = resolveProviderExecConfig(providerConfig, getGeminiApiKey());
+    execProvider = execConfig.provider;
+    execApiKey = execConfig.apiKey;
+
+    if (!execConfig.apiKey) {
+      const err = formatProviderRuntimeError(execConfig.provider, new Error("Missing API key"), undefined);
+      res.status(err.status).json({ error: err.message });
       return;
     }
 
@@ -164,88 +213,72 @@ app.post("/api/analyze-project", async (req, res) => {
       JSON.stringify(sanitizedDigest),
     ].join("\n");
 
+    const projectSchema = {
+      type: "object",
+      properties: {
+        projectTitle: { type: "string" },
+        appSummary: { type: "string" },
+        architectureHighlight: { type: "string" },
+        overviewStoryScript: { type: "string" },
+        overviewChapters: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              summary: { type: "string" },
+            },
+            required: ["title", "summary"],
+          },
+        },
+        features: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              summary: { type: "string" },
+              category: { type: "string" },
+              entryNodeId: { type: "string" },
+              entryFile: { type: "string" },
+              involvedNodeIds: {
+                type: "array",
+                items: { type: "string" },
+              },
+              involvedFiles: {
+                type: "array",
+                items: { type: "string" },
+              },
+              outcomeSummary: { type: "string" },
+            },
+            required: [
+              "id",
+              "title",
+              "summary",
+              "category",
+              "entryNodeId",
+              "entryFile",
+              "involvedNodeIds",
+              "involvedFiles",
+              "outcomeSummary",
+            ],
+          },
+        },
+      },
+      required: [
+        "projectTitle",
+        "appSummary",
+        "architectureHighlight",
+        "overviewStoryScript",
+        "overviewChapters",
+        "features",
+      ],
+    };
+
     let clientClosed = false;
     req.on("close", () => {
       clientClosed = true;
-    });
-
-    const stream = await ai.interactions.create({
-      model: "gemini-4-hydrogen",
-      input: prompt,
-      system_instruction:
-        "همیشه فقط خروجی JSON معتبر مطابق schema برگردان. همه متون توضیحی باید به زبان فارسی استاندارد، دقیق، داستانی و قابل فهم باشند و دقیقاً بر پایه فایل‌ها و گره‌های واقعی پروژه استوار باشند.",
-      generation_config: {
-        thinking_level: level,
-        thinking_summaries: "auto",
-      },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            projectTitle: { type: "string" },
-            appSummary: { type: "string" },
-            architectureHighlight: { type: "string" },
-            overviewStoryScript: { type: "string" },
-            overviewChapters: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  title: { type: "string" },
-                  summary: { type: "string" },
-                },
-                required: ["title", "summary"],
-              },
-            },
-            features: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  title: { type: "string" },
-                  summary: { type: "string" },
-                  category: { type: "string" },
-                  entryNodeId: { type: "string" },
-                  entryFile: { type: "string" },
-                  involvedNodeIds: {
-                    type: "array",
-                    items: { type: "string" },
-                  },
-                  involvedFiles: {
-                    type: "array",
-                    items: { type: "string" },
-                  },
-                  outcomeSummary: { type: "string" },
-                },
-                required: [
-                  "id",
-                  "title",
-                  "summary",
-                  "category",
-                  "entryNodeId",
-                  "entryFile",
-                  "involvedNodeIds",
-                  "involvedFiles",
-                  "outcomeSummary",
-                ],
-              },
-            },
-          },
-          required: [
-            "projectTitle",
-            "appSummary",
-            "architectureHighlight",
-            "overviewStoryScript",
-            "overviewChapters",
-            "features",
-          ],
-        },
-      },
-      stream: true,
-      store: false,
     });
 
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
@@ -287,96 +320,73 @@ app.post("/api/analyze-project", async (req, res) => {
       });
     }, 1200);
 
+    let rawText = "";
     try {
-      for await (const event of stream) {
-        if (clientClosed) break;
-
-        if (event.event_type === "error") {
-          const errObj = event as { error?: { message?: string } };
-          throw new Error(errObj.error?.message || "خطای استریم مدل جمینای");
-        }
-
-        if (event.event_type === "step.start" && phase === "connecting") {
-          phase = "thinking";
-          writeEvent({
-            type: "progress",
-            snapshot: extractStreamedAnalysisProgress(
-              accumulatedText,
-              phase,
-              thinkingCount,
-              lastThoughtHint
-            ),
-          });
-        } else if (event.event_type === "step.delta") {
-          const delta = event.delta;
-          if (delta.type === "thought_summary" || delta.type === "thought_signature") {
+      rawText = await streamProjectAnalysisAcrossProviders({
+        execConfig,
+        defaultAiClient: ai,
+        prompt,
+        systemInstruction:
+          "همیشه فقط خروجی JSON معتبر مطابق schema برگردان. همه متون توضیحی باید به زبان فارسی استاندارد، دقیق، داستانی و قابل فهم باشند و دقیقاً بر پایه فایل‌ها و گره‌های واقعی پروژه استوار باشند.",
+        level,
+        schema: projectSchema,
+        isAborted: () => clientClosed,
+        onStartThinking: () => {
+          if (phase === "connecting") {
             phase = "thinking";
-            thinkingCount += 1;
-            if (
-              delta.type === "thought_summary" &&
-              delta.content &&
-              typeof delta.content === "object" &&
-              "text" in delta.content &&
-              typeof delta.content.text === "string" &&
-              delta.content.text.trim()
-            ) {
-              lastThoughtHint = delta.content.text.trim().slice(0, 140);
-            }
-            const now = Date.now();
-            if (now - lastEmitAt >= 150) {
-              lastEmitAt = now;
-              writeEvent({
-                type: "progress",
-                snapshot: extractStreamedAnalysisProgress(
-                  accumulatedText,
-                  phase,
-                  thinkingCount,
-                  lastThoughtHint
-                ),
-              });
-            }
-          } else if (delta.type === "text" && delta.text) {
-            phase = "generating";
-            accumulatedText += delta.text;
-            const snapshot = extractStreamedAnalysisProgress(
-              accumulatedText,
-              phase,
-              thinkingCount,
-              lastThoughtHint
-            );
-            const now = Date.now();
-            const milestoneChanged =
-              snapshot.discoveredFeaturesCount > lastFeaturesCount ||
-              snapshot.hasTitle !== lastTitleFound ||
-              snapshot.hasStory !== lastStoryFound;
+            writeEvent({
+              type: "progress",
+              snapshot: extractStreamedAnalysisProgress(
+                accumulatedText,
+                phase,
+                thinkingCount,
+                lastThoughtHint
+              ),
+            });
+          }
+        },
+        onThoughtHint: (hint) => {
+          phase = "thinking";
+          thinkingCount += 1;
+          if (hint) lastThoughtHint = hint;
+          const now = Date.now();
+          if (now - lastEmitAt >= 150) {
+            lastEmitAt = now;
+            writeEvent({
+              type: "progress",
+              snapshot: extractStreamedAnalysisProgress(
+                accumulatedText,
+                phase,
+                thinkingCount,
+                lastThoughtHint
+              ),
+            });
+          }
+        },
+        onTextChunk: (delta) => {
+          phase = "generating";
+          accumulatedText += delta;
+          const snapshot = extractStreamedAnalysisProgress(
+            accumulatedText,
+            phase,
+            thinkingCount,
+            lastThoughtHint
+          );
+          const now = Date.now();
+          const milestoneChanged =
+            snapshot.discoveredFeaturesCount > lastFeaturesCount ||
+            snapshot.hasTitle !== lastTitleFound ||
+            snapshot.hasStory !== lastStoryFound;
 
-            if (milestoneChanged || now - lastEmitAt >= 140) {
-              lastEmitAt = now;
-              lastFeaturesCount = snapshot.discoveredFeaturesCount;
-              lastTitleFound = snapshot.hasTitle;
-              lastStoryFound = snapshot.hasStory;
-              writeEvent({ type: "progress", snapshot });
-            }
+          if (milestoneChanged || now - lastEmitAt >= 140) {
+            lastEmitAt = now;
+            lastFeaturesCount = snapshot.discoveredFeaturesCount;
+            lastTitleFound = snapshot.hasTitle;
+            lastStoryFound = snapshot.hasStory;
+            writeEvent({ type: "progress", snapshot });
           }
-        } else if (event.event_type === "interaction.completed") {
-          if (!accumulatedText.trim() && Array.isArray(event.interaction.steps)) {
-            const fallbackParts: string[] = [];
-            for (const step of event.interaction.steps) {
-              if (step.type === "model_output" && Array.isArray(step.content)) {
-                for (const item of step.content) {
-                  if (item.type === "text" && typeof item.text === "string") {
-                    fallbackParts.push(item.text);
-                  }
-                }
-              }
-            }
-            const fallbackText = fallbackParts.join("").trim();
-            if (fallbackText) {
-              accumulatedText = fallbackText;
-            }
-          }
-        }
-      }
+        },
+      });
     } finally {
       clearInterval(heartbeat);
     }
@@ -386,25 +396,25 @@ app.post("/api/analyze-project", async (req, res) => {
       return;
     }
 
-    const rawText = accumulatedText.trim();
-    if (!rawText) {
-      writeEvent({ type: "error", error: "پاسخ متنی از مدل جمینای دریافت نشد." });
+    const finalText = rawText.trim();
+    if (!finalText) {
+      writeEvent({ type: "error", error: "پاسخ متنی از مدل هوش مصنوعی دریافت نشد." });
       res.end();
       return;
     }
 
-    const parsed = JSON.parse(rawText);
+    const parsed = JSON.parse(finalText);
     writeEvent({
       type: "progress",
       snapshot: {
-        ...extractStreamedAnalysisProgress(rawText, "generating", thinkingCount, lastThoughtHint),
+        ...extractStreamedAnalysisProgress(finalText, "generating", thinkingCount, lastThoughtHint),
         percent: 100,
       },
     });
     writeEvent({ type: "result", data: parsed });
     res.end();
   } catch (err) {
-    const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
+    const friendly = formatProviderRuntimeError(execProvider, err, execApiKey);
     if (!res.headersSent) {
       res.status(friendly.status).json({ error: friendly.message });
     } else if (!res.writableEnded) {
@@ -415,9 +425,19 @@ app.post("/api/analyze-project", async (req, res) => {
 });
 
 app.post("/api/analyze-feature", async (req, res) => {
+  let execProvider: "gemini" | "openai" | "anthropic" = "gemini";
+  let execApiKey: string | undefined = getGeminiApiKey();
+
   try {
-    const { projectName, feature, subgraphNodes, subgraphEdges, sourceFiles, reasoningLevel } =
-      req.body ?? {};
+    const {
+      projectName,
+      feature,
+      subgraphNodes,
+      subgraphEdges,
+      sourceFiles,
+      reasoningLevel,
+      providerConfig,
+    } = req.body ?? {};
     if (!feature || !Array.isArray(subgraphNodes)) {
       res.status(400).json({ error: "اطلاعات قابلیت یا زیرگراف ارسال نشده است." });
       return;
@@ -484,87 +504,94 @@ app.post("/api/analyze-feature", async (req, res) => {
       .filter(Boolean)
       .join("\n");
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-4-hydrogen",
-      input: prompt,
-      system_instruction:
-        "فقط JSON ساختاریافته مطابق schema برگردان. توضیحات فارسی باید آموزشی، دقیق، صمیمی و منطبق بر خطوط کد واقعی و گره‌های Graphify باشد.",
-      generation_config: {
-        thinking_level: level,
-      },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            featureId: { type: "string" },
-            featureTitle: { type: "string" },
-            entryPointSummary: { type: "string" },
-            completionSummary: { type: "string" },
-            fullAudioScript: { type: "string" },
-            steps: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  stepIndex: { type: "integer" },
-                  phase: { type: "string" },
-                  title: { type: "string" },
-                  nodeId: { type: "string" },
-                  fromNodeId: { type: "string" },
-                  edgeLabel: { type: "string" },
-                  filePath: { type: "string" },
-                  symbolName: { type: "string" },
-                  startLine: { type: "integer" },
-                  endLine: { type: "integer" },
-                  codeSnippet: { type: "string" },
-                  lineExplanations: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      properties: {
-                        lineNumber: { type: "integer" },
-                        codeLine: { type: "string" },
-                        explanation: { type: "string" },
-                      },
-                      required: ["lineNumber", "codeLine", "explanation"],
-                    },
+    const execConfig = resolveProviderExecConfig(providerConfig, getGeminiApiKey());
+    execProvider = execConfig.provider;
+    execApiKey = execConfig.apiKey;
+
+    if (!execConfig.apiKey) {
+      const err = formatProviderRuntimeError(execConfig.provider, new Error("Missing API key"), undefined);
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+
+    const featureSchema = {
+      type: "object",
+      properties: {
+        featureId: { type: "string" },
+        featureTitle: { type: "string" },
+        entryPointSummary: { type: "string" },
+        completionSummary: { type: "string" },
+        fullAudioScript: { type: "string" },
+        steps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              stepIndex: { type: "integer" },
+              phase: { type: "string" },
+              title: { type: "string" },
+              nodeId: { type: "string" },
+              fromNodeId: { type: "string" },
+              edgeLabel: { type: "string" },
+              filePath: { type: "string" },
+              symbolName: { type: "string" },
+              startLine: { type: "integer" },
+              endLine: { type: "integer" },
+              codeSnippet: { type: "string" },
+              lineExplanations: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    lineNumber: { type: "integer" },
+                    codeLine: { type: "string" },
+                    explanation: { type: "string" },
                   },
-                  narration: { type: "string" },
+                  required: ["lineNumber", "codeLine", "explanation"],
                 },
-                required: [
-                  "stepIndex",
-                  "phase",
-                  "title",
-                  "nodeId",
-                  "filePath",
-                  "symbolName",
-                  "startLine",
-                  "endLine",
-                  "codeSnippet",
-                  "lineExplanations",
-                  "narration",
-                ],
               },
+              narration: { type: "string" },
             },
+            required: [
+              "stepIndex",
+              "phase",
+              "title",
+              "nodeId",
+              "filePath",
+              "symbolName",
+              "startLine",
+              "endLine",
+              "codeSnippet",
+              "lineExplanations",
+              "narration",
+            ],
           },
-          required: [
-            "featureId",
-            "featureTitle",
-            "entryPointSummary",
-            "completionSummary",
-            "fullAudioScript",
-            "steps",
-          ],
         },
       },
-      store: false,
-    });
+      required: [
+        "featureId",
+        "featureTitle",
+        "entryPointSummary",
+        "completionSummary",
+        "fullAudioScript",
+        "steps",
+      ],
+    };
 
-    const rawText = interaction.output_text?.trim();
+    const rawText = (
+      await generateFeatureWalkthroughAcrossProviders({
+        execConfig,
+        defaultAiClient: ai,
+        prompt,
+        systemInstruction:
+          "فقط JSON ساختاریافته مطابق schema برگردان. توضیحات فارسی باید آموزشی، دقیق، صمیمی و منطبق بر خطوط کد واقعی و گره‌های Graphify باشد.",
+        level,
+        schema: featureSchema,
+      })
+    ).trim();
+
     if (!rawText) {
-      res.status(502).json({ error: "تحلیل مسیر قابلیت از جمینای دریافت نشد." });
+      res.status(502).json({ error: "تحلیل مسیر قابلیت از مدل هوش مصنوعی دریافت نشد." });
       return;
     }
 
@@ -575,12 +602,17 @@ app.post("/api/analyze-feature", async (req, res) => {
       subgraphEdges: cleanSubgraphEdges,
     });
   } catch (err) {
-    const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
+    const friendly = formatProviderRuntimeError(execProvider, err, execApiKey);
     res.status(friendly.status).json({ error: friendly.message });
   }
 });
 
 app.post("/api/narrate", async (req, res) => {
+  const customGeminiKey = sanitizeApiKey(
+    typeof req.body?.geminiApiKey === "string" ? req.body.geminiApiKey : undefined
+  );
+  const effectiveAudioKey = customGeminiKey ?? getGeminiApiKey();
+
   try {
     const { text, voice, style } = req.body ?? {};
     if (typeof text !== "string" || !text.trim()) {
@@ -596,9 +628,16 @@ app.post("/api/narrate", async (req, res) => {
 
     const chunks = splitSpeechChunks(text, 1050);
     const wavBuffers: Buffer[] = [];
+    const ttsClient = customGeminiKey
+      ? new GoogleGenAI({
+          apiKey: customGeminiKey,
+          apiVersion: "v1beta",
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+        })
+      : audioAi;
 
     for (const chunk of chunks) {
-      const interaction = await audioAi.interactions.create({
+      const interaction = await ttsClient.interactions.create({
         model: "gemini-3.8-flash-lite-tts",
         input: [
           {
@@ -637,7 +676,7 @@ app.post("/api/narrate", async (req, res) => {
       mimeType: "audio/wav",
     });
   } catch (err) {
-    const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
+    const friendly = extractFriendlyGeminiError(err, effectiveAudioKey);
     res.status(friendly.status).json({ error: friendly.message });
   }
 });
