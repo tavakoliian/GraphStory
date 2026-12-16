@@ -1,0 +1,8 @@
+{
+  "name": "Remix GraphStory - راوی هوشمند معماری کد",
+  "description": "تبدیل خروجی‌های Graphify و کدهای پروژه به داستان صوتی فارسی و شبیه‌ساز متحرک خط‌به‌خط قابلیت‌ها با جمینای",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

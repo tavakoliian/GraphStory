@@ -1,0 +1,477 @@
+import "dotenv/config";
+import express from "express";
+import fs from "node:fs";
+import path from "node:path";
+import { GoogleGenAI } from "@google/genai";
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+
+app.use(express.json({ limit: "15mb" }));
+
+// Module-scope Gemini clients per @google/genai SDK guidelines
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
+
+// Dedicated v1beta client for Gemini 3.8 TTS audio generation
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: "v1beta",
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
+
+const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Zephyr", "Fenrir"]);
+
+function extractFriendlyGeminiError(err: unknown): { status: number; message: string } {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const lower = rawMessage.toLowerCase();
+
+  if (!process.env.GEMINI_API_KEY) {
+    return {
+      status: 500,
+      message: "کلید GEMINI_API_KEY در تنظیمات سرور (Settings > Secrets) تنظیم نشده است.",
+    };
+  }
+  if (lower.includes("api_key_invalid") || lower.includes("permission_denied") || lower.includes("403")) {
+    return {
+      status: 403,
+      message: "دسترسی کلید جمینای تایید نشد. لطفاً کلید API را در بخش Settings > Secrets بررسی کنید.",
+    };
+  }
+  if (lower.includes("resource_exhausted") || lower.includes("429")) {
+    return {
+      status: 429,
+      message: "سهمیه درخواست جمینای موقتاً تکمیل شده است. لطفاً چند لحظه بعد دوباره تلاش کنید.",
+    };
+  }
+  return {
+    status: 500,
+    message: `خطا در ارتباط با سرویس جمینای: ${rawMessage}`,
+  };
+}
+
+function cleanTextForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/[*_#>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Merges multiple 24kHz mono 16-bit PCM WAV buffers into a single valid RIFF WAV buffer.
+ */
+function mergeWavBuffers(buffers: Buffer[]): Buffer {
+  if (buffers.length === 1) return buffers[0];
+  const pcmParts = buffers.map((buf) => (buf.length > 44 ? buf.subarray(44) : buf));
+  const totalPcmBytes = pcmParts.reduce((sum, part) => sum + part.length, 0);
+
+  const header = Buffer.alloc(44);
+  buffers[0].copy(header, 0, 0, Math.min(44, buffers[0].length));
+  header.writeUInt32LE(36 + totalPcmBytes, 4);
+  header.writeUInt32LE(totalPcmBytes, 40);
+
+  return Buffer.concat([header, ...pcmParts]);
+}
+
+function splitSpeechChunks(text: string, maxChars = 1100): string[] {
+  const cleaned = cleanTextForSpeech(text);
+  if (cleaned.length <= maxChars) return [cleaned];
+
+  const sentences = cleaned.split(/(?<=[.!؟\n])\s+/);
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const sentence of sentences) {
+    if ((current + " " + sentence).trim().length > maxChars && current.trim().length > 0) {
+      chunks.push(current.trim());
+      current = sentence;
+    } else {
+      current = (current + " " + sentence).trim();
+    }
+  }
+  if (current.trim().length > 0) {
+    chunks.push(current.trim());
+  }
+  return chunks.length > 0 ? chunks : [cleaned.slice(0, maxChars)];
+}
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+  });
+});
+
+app.post("/api/analyze-project", async (req, res) => {
+  try {
+    const { digest, hasSourceCode } = req.body ?? {};
+    if (!digest) {
+      res.status(400).json({ error: "اطلاعات گراف پروژه ارسال نشده است." });
+      return;
+    }
+
+    const prompt = [
+      "شما یک معمار ارشد نرم‌افزار و قصه‌گوی فنی هستید که پروژه‌های نرم‌افزاری را به زبان فارسی روان، داستانی و آموزشی توضیح می‌دهید.",
+      "بر اساس داده‌های ساختاریافته زیر که از خروجی ابزار Graphify استخراج شده‌اند:",
+      "۱. یک داستان کلی و جذاب (overviewStoryScript) به زبان فارسی بنویسید که مخصوص تبدیل به صدا (TTS) باشد؛ بنابراین از علامت‌های مارک‌داون، بکتیک، کدنویسی یا خط تیره تزیینی استفاده نکنید و جمله‌ها را روان، شنیدنی و پیوسته بنویسید تا گوینده آن را مانند روایت یک مستند فنی درباره هدف و کارکرد اپلیکیشن بخواند (حدود ۱۸۰ تا ۲۶۰ کلمه).",
+      "۲. بخش‌های اصلی داستان را در ۳ تا ۵ فصل کوتاه (overviewChapters) دسته‌بندی کنید.",
+      "۳. فهرستی از ۶ تا ۱۰ قابلیت کلیدی و واقعی (features) این اپلیکیشن استخراج کنید (بر اساس routeها، action/loaderها، سرویس‌ها و هاب‌های گراف). برای هر قابلیت:",
+      "   - id یکتا و انگلیسی کوتاه",
+      "   - title فارسی شفاف و کاربردی",
+      "   - summary توضیح یک‌خطی فارسی",
+      "   - category دسته‌بندی کوتاه فارسی (مثل احراز هویت، مدیریت دوره‌ها، آزمون و ارزیابی، پرداخت، داشبورد)",
+      "   - entryNodeId حتماً یکی از idهای گره‌های موجود در digest.rankedFiles باشد",
+      "   - entryFile مسیر فایل ورودی واقعی از digest",
+      "   - involvedNodeIds آرایه‌ای از چند node id مرتبط از digest",
+      "   - involvedFiles آرایه‌ای از مسیر فایل‌های مرتبط از digest",
+      "   - outcomeSummary خلاصه فارسی نتیجه نهایی اجرای این قابلیت",
+      hasSourceCode
+        ? "توجه: فایل‌های سورس‌کد واقعی کاربر هم در مرورگر بارگذاری شده‌اند و در مرحله بعد هنگام کلیک روی هر قابلیت برای تحلیل خط‌به‌خط استفاده خواهند شد."
+        : "توجه: کاربر فعلاً در حالت پیش‌نمایش بدون سورس‌کد کامل است.",
+      "",
+      "داده گراف پروژه:",
+      JSON.stringify(digest),
+    ].join("\n");
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-4-hydrogen",
+      input: prompt,
+      system_instruction:
+        "همیشه فقط خروجی JSON معتبر مطابق schema برگردان. همه متون توضیحی باید به زبان فارسی استاندارد، دقیق، داستانی و قابل فهم باشند و دقیقاً بر پایه فایل‌ها و گره‌های واقعی پروژه استوار باشند.",
+      generation_config: {
+        thinking_level: "medium",
+      },
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            projectTitle: { type: "string" },
+            appSummary: { type: "string" },
+            architectureHighlight: { type: "string" },
+            overviewStoryScript: { type: "string" },
+            overviewChapters: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  title: { type: "string" },
+                  summary: { type: "string" },
+                },
+                required: ["title", "summary"],
+              },
+            },
+            features: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  title: { type: "string" },
+                  summary: { type: "string" },
+                  category: { type: "string" },
+                  entryNodeId: { type: "string" },
+                  entryFile: { type: "string" },
+                  involvedNodeIds: {
+                    type: "array",
+                    items: { type: "string" },
+                  },
+                  involvedFiles: {
+                    type: "array",
+                    items: { type: "string" },
+                  },
+                  outcomeSummary: { type: "string" },
+                },
+                required: [
+                  "id",
+                  "title",
+                  "summary",
+                  "category",
+                  "entryNodeId",
+                  "entryFile",
+                  "involvedNodeIds",
+                  "involvedFiles",
+                  "outcomeSummary",
+                ],
+              },
+            },
+          },
+          required: [
+            "projectTitle",
+            "appSummary",
+            "architectureHighlight",
+            "overviewStoryScript",
+            "overviewChapters",
+            "features",
+          ],
+        },
+      },
+      store: false,
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: "پاسخ متنی از مدل جمینای دریافت نشد." });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText);
+    res.json(parsed);
+  } catch (err) {
+    const friendly = extractFriendlyGeminiError(err);
+    res.status(friendly.status).json({ error: friendly.message });
+  }
+});
+
+app.post("/api/analyze-feature", async (req, res) => {
+  try {
+    const { projectName, feature, subgraphNodes, subgraphEdges, sourceFiles } = req.body ?? {};
+    if (!feature || !Array.isArray(subgraphNodes)) {
+      res.status(400).json({ error: "اطلاعات قابلیت یا زیرگراف ارسال نشده است." });
+      return;
+    }
+
+    const hasRealFiles = sourceFiles && Object.keys(sourceFiles).length > 0;
+
+    const compactNodes = subgraphNodes.map((n: Record<string, unknown>) => ({
+      id: n.id,
+      label: n.label,
+      source_file: n.source_file,
+      degree: n.degree,
+    }));
+
+    const compactEdges = (Array.isArray(subgraphEdges) ? subgraphEdges : []).map(
+      (e: Record<string, unknown>) => ({
+        from: e.from,
+        to: e.to,
+        label: e.label,
+      })
+    );
+
+    const prompt = [
+      `پروژه: ${projectName || "نامشخص"}`,
+      `قابلیت انتخاب‌شده: ${feature.title} — ${feature.summary}`,
+      "",
+      "وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی و کاملاً دقیق از مسیر اجرای این قابلیت است. مسیر باید در ۴ تا ۷ گام مرتب از لحظه ورود درخواست تا پایان اجرا چیده شود:",
+      "- گام اول حتماً با phase برابر 'entry' باشد: دقیقاً توضیح دهد درخواست کجا وارد می‌شود (route، endpoint، action/loader، یا کامپوننت UI).",
+      "- گام‌های میانی با phase برابر 'execution' باشند: نشان دهند کدام توابع/سرویس‌ها پشت هم صدا زده می‌شوند و چه کدی اجرا می‌شود.",
+      "- گام آخر حتماً با phase برابر 'completion' باشد: نشان دهد در پایان کار چه اتفاقی می‌افتد (پاسخ HTTP، ثبت در دیتابیس، تغییر وضعیت UI یا ریدایرکت).",
+      "",
+      "قواعد بسیار مهم:",
+      "۱. مقدار nodeId در هر گام باید دقیقاً یکی از idهای داخل subgraphNodes زیر باشد تا گراف همزمان روی همان گره روشن شود. برای گام‌های پس از گام اول، fromNodeId را گره قبلی در زنجیره قرار دهید.",
+      hasRealFiles
+        ? "۲. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، codeSnippet باید دقیقاً بخشی از کد واقعی همان فایل باشد و startLine / endLine و lineExplanations دقیقاً منطبق با شماره خط‌های واقعی فایل باشند. برای هر خط کلیدی داخل قطعه کد (حداقل ۳ تا ۸ خط در هر گام)، در lineExplanations توضیح روشن فارسی بنویسید که آن خط دقیقاً چه کاری انجام می‌دهد."
+        : "۲. فایل‌های سورس‌کد در دسترس نیستند (حالت پیش‌نمایش نمونه). بر اساس نام توابع و فایل‌های گراف، یک کد شبه‌واقعی خوانا و مستند تولید کنید و در شروع codeSnippet با کامنت مشخص کنید که بازسازی‌شده از گراف است، و برای هر خط آن توضیح خط‌به‌خط بنویسید.",
+      "۳. متن narration در هر گام باید یک روایت صوتی فارسی روان و داستانی (۲ تا ۴ جمله، بدون علامت مارک‌داون یا بکتیک) باشد تا کاربر همزمان با انیمیشن گراف و هایلایت خط کد، آن را بشنود.",
+      "۴. در fullAudioScript کل داستان این قابلیت را در یک متن پیوسته و خوش‌آهنگ بدون علائم مارک‌داون جمع‌بندی کنید.",
+      "",
+      "گره‌های زیرگراف (subgraphNodes):",
+      JSON.stringify(compactNodes),
+      "",
+      "یال‌های زیرگراف (subgraphEdges):",
+      JSON.stringify(compactEdges),
+      "",
+      hasRealFiles ? "سورس‌کد واقعی فایل‌های مرتبط (با شماره خط):" : "",
+      hasRealFiles ? JSON.stringify(sourceFiles) : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-4-hydrogen",
+      input: prompt,
+      system_instruction:
+        "فقط JSON ساختاریافته مطابق schema برگردان. توضیحات فارسی باید آموزشی، دقیق، صمیمی و منطبق بر خطوط کد واقعی و گره‌های Graphify باشد.",
+      generation_config: {
+        thinking_level: "medium",
+      },
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            featureId: { type: "string" },
+            featureTitle: { type: "string" },
+            entryPointSummary: { type: "string" },
+            completionSummary: { type: "string" },
+            fullAudioScript: { type: "string" },
+            steps: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  stepIndex: { type: "integer" },
+                  phase: { type: "string" },
+                  title: { type: "string" },
+                  nodeId: { type: "string" },
+                  fromNodeId: { type: "string" },
+                  edgeLabel: { type: "string" },
+                  filePath: { type: "string" },
+                  symbolName: { type: "string" },
+                  startLine: { type: "integer" },
+                  endLine: { type: "integer" },
+                  codeSnippet: { type: "string" },
+                  lineExplanations: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        lineNumber: { type: "integer" },
+                        codeLine: { type: "string" },
+                        explanation: { type: "string" },
+                      },
+                      required: ["lineNumber", "codeLine", "explanation"],
+                    },
+                  },
+                  narration: { type: "string" },
+                },
+                required: [
+                  "stepIndex",
+                  "phase",
+                  "title",
+                  "nodeId",
+                  "filePath",
+                  "symbolName",
+                  "startLine",
+                  "endLine",
+                  "codeSnippet",
+                  "lineExplanations",
+                  "narration",
+                ],
+              },
+            },
+          },
+          required: [
+            "featureId",
+            "featureTitle",
+            "entryPointSummary",
+            "completionSummary",
+            "fullAudioScript",
+            "steps",
+          ],
+        },
+      },
+      store: false,
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: "تحلیل مسیر قابلیت از جمینای دریافت نشد." });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText);
+    res.json({
+      ...parsed,
+      subgraphNodes,
+      subgraphEdges: subgraphEdges ?? [],
+    });
+  } catch (err) {
+    const friendly = extractFriendlyGeminiError(err);
+    res.status(friendly.status).json({ error: friendly.message });
+  }
+});
+
+app.post("/api/narrate", async (req, res) => {
+  try {
+    const { text, voice, style } = req.body ?? {};
+    if (typeof text !== "string" || !text.trim()) {
+      res.status(400).json({ error: "متن برای تولید صدا ارسال نشده است." });
+      return;
+    }
+
+    const chosenVoice = typeof voice === "string" && ALLOWED_VOICES.has(voice) ? voice : "Kore";
+    const speechStyle =
+      typeof style === "string" && style.trim()
+        ? style.trim()
+        : "Warm, articulate Persian educational software storyteller with clear pacing";
+
+    const chunks = splitSpeechChunks(text, 1050);
+    const wavBuffers: Buffer[] = [];
+
+    for (const chunk of chunks) {
+      const interaction = await audioAi.interactions.create({
+        model: "gemini-3.8-flash-lite-tts",
+        input: [
+          {
+            type: "text",
+            text: chunk,
+            annotations: [
+              {
+                type: "speech_metadata",
+                style: speechStyle,
+              },
+            ],
+          },
+        ],
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: [
+            {
+              voice: chosenVoice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({ error: "خروجی صوتی از مدل TTS جمینای دریافت نشد." });
+        return;
+      }
+      wavBuffers.push(Buffer.from(audio.data, "base64"));
+    }
+
+    const finalWav = mergeWavBuffers(wavBuffers);
+    res.json({
+      audioBase64: finalWav.toString("base64"),
+      mimeType: "audio/wav",
+    });
+  } catch (err) {
+    const friendly = extractFriendlyGeminiError(err);
+    res.status(friendly.status).json({ error: friendly.message });
+  }
+});
+
+async function startServer() {
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      const indexFile = path.join(distDir, "index.html");
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send("Build artifacts not found.");
+      }
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

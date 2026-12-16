@@ -1,0 +1,329 @@
+import React, { useEffect, useRef } from 'react';
+import {
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  RotateCcw,
+  Loader2,
+  Volume2,
+  FileCode2,
+  ArrowDownLeft,
+  Cpu,
+  CheckCircle2,
+} from 'lucide-react';
+import type { FeatureWalkthrough, VoiceOption, WalkthroughPhase } from '../types/graphify';
+
+interface SynchronizedCodePanelProps {
+  walkthrough: FeatureWalkthrough;
+  hasRealSourceCode: boolean;
+  activeStepIndex: number;
+  activeLineNumber: number | null;
+  isPlaying: boolean;
+  isLoadingAudio: boolean;
+  autoAdvance: boolean;
+  voice: VoiceOption;
+  audioError: string | null;
+  onSelectStep: (idx: number) => void;
+  onSelectLine: (lineNumber: number) => void;
+  onTogglePlay: () => void;
+  onReplayStep: () => void;
+  onToggleAutoAdvance: () => void;
+  onChangeVoice: (voice: VoiceOption) => void;
+}
+
+const PHASE_META: Record<
+  WalkthroughPhase,
+  { label: string; colorClass: string; Icon: React.FC<{ className?: string }> }
+> = {
+  entry: {
+    label: '۱. ورود درخواست',
+    colorClass: 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800',
+    Icon: ArrowDownLeft,
+  },
+  execution: {
+    label: '۲. اجرای کد',
+    colorClass: 'text-sky-800 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800',
+    Icon: Cpu,
+  },
+  completion: {
+    label: '۳. پایان مسیر و نتیجه',
+    colorClass: 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800',
+    Icon: CheckCircle2,
+  },
+};
+
+export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
+  walkthrough,
+  hasRealSourceCode,
+  activeStepIndex,
+  activeLineNumber,
+  isPlaying,
+  isLoadingAudio,
+  autoAdvance,
+  voice,
+  audioError,
+  onSelectStep,
+  onSelectLine,
+  onTogglePlay,
+  onReplayStep,
+  onToggleAutoAdvance,
+  onChangeVoice,
+}) => {
+  const step = walkthrough.steps[activeStepIndex];
+  const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (activeLineNumber !== null && lineRefs.current[activeLineNumber]) {
+      lineRefs.current[activeLineNumber]?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+      });
+    }
+  }, [activeLineNumber, activeStepIndex]);
+
+  if (!step) return null;
+
+  const phaseMeta = PHASE_META[step.phase] ?? PHASE_META.execution;
+  const PhaseIcon = phaseMeta.Icon;
+
+  const snippetLines = step.codeSnippet.split(/\r?\n/);
+  const explanationMap = new Map(
+    step.lineExplanations.map((le) => [le.lineNumber, le])
+  );
+
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col overflow-hidden h-full min-h-[460px]">
+      {/* Step Header */}
+      <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold ${phaseMeta.colorClass}`}
+            >
+              <PhaseIcon className="w-3.5 h-3.5" />
+              <span>{phaseMeta.label}</span>
+            </span>
+
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              گام {activeStepIndex + 1} از {walkthrough.steps.length}
+            </span>
+          </div>
+
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            {hasRealSourceCode ? 'کد واقعی پروژه' : 'کد بازسازی‌شده از گراف'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{step.title}</h3>
+          <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+            <FileCode2 className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+            <code dir="ltr" className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+              {step.filePath}:{step.startLine}-{step.endLine}
+            </code>
+          </div>
+        </div>
+      </div>
+
+      {/* Synchronized Code Block (LTR) */}
+      <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+        <div dir="ltr" className="bg-slate-950 text-slate-100 p-3 font-mono text-xs overflow-x-auto">
+          {snippetLines.map((lineText, idx) => {
+            const lineNum = step.startLine + idx;
+            const hasExp = explanationMap.has(lineNum);
+            const isSelected = activeLineNumber === lineNum;
+
+            return (
+              <div
+                key={lineNum}
+                ref={(el) => {
+                  lineRefs.current[lineNum] = el;
+                }}
+                onClick={() => onSelectLine(lineNum)}
+                className={`flex items-start gap-3 px-2 py-1 rounded transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-sky-500/25 ring-1 ring-sky-400/60'
+                    : hasExp
+                      ? 'hover:bg-slate-800/70'
+                      : 'opacity-80 hover:bg-slate-900'
+                }`}
+              >
+                <span className="w-9 text-right select-none text-slate-500 tabular-nums shrink-0">
+                  {lineNum}
+                </span>
+                <pre className="whitespace-pre text-slate-100 flex-1 overflow-visible">
+                  {lineText || ' '}
+                </pre>
+                {hasExp && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${
+                      isSelected ? 'bg-sky-400' : 'bg-slate-600'
+                    }`}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Line-by-line Persian Explanations */}
+        <div className="p-4 space-y-3 bg-white dark:bg-slate-900">
+          <div className="flex items-center justify-between">
+            <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              شرح خط‌به‌خط این بخش از کد
+            </h4>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              برای هایلایت شدن در کد روی هر خط کلیک کنید
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            {step.lineExplanations.map((item) => {
+              const isSelected = activeLineNumber === item.lineNumber;
+              return (
+                <button
+                  key={item.lineNumber}
+                  type="button"
+                  onClick={() => onSelectLine(item.lineNumber)}
+                  className={`w-full text-right rounded-lg border px-3 py-2.5 transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'border-sky-300 dark:border-sky-500/60 bg-sky-50/70 dark:bg-sky-950/50'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
+                      خط {item.lineNumber}
+                    </span>
+                    <code
+                      dir="ltr"
+                      className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[70%]"
+                    >
+                      {item.codeLine.trim()}
+                    </code>
+                  </div>
+                  <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+                    {item.explanation}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Synchronized Audio Narration Footer */}
+      <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 p-4 space-y-3">
+        {/* Spoken Narration Text */}
+        <div className="bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+              <Volume2 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+              <span>روایت صوتی این گام</span>
+            </span>
+            {step.phase === 'entry' && (
+              <span>نقطه شروع درخواست</span>
+            )}
+            {step.phase === 'completion' && (
+              <span>پایان و خروجی عملیات</span>
+            )}
+          </div>
+          <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed">{step.narration}</p>
+        </div>
+
+        {audioError && (
+          <p className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 rounded-md px-2.5 py-1.5">
+            {audioError}
+          </p>
+        )}
+
+        {/* Playback & Step Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isLoadingAudio}
+              onClick={onTogglePlay}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 dark:bg-sky-600 dark:hover:bg-sky-500 disabled:bg-sky-300 dark:disabled:bg-sky-900 dark:disabled:text-slate-300 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {isLoadingAudio ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>در حال تولید صدا...</span>
+                </>
+              ) : isPlaying ? (
+                <>
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>توقف</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5" />
+                  <span>پخش با انیمیشن</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={activeStepIndex === 0}
+              onClick={() => onSelectStep(activeStepIndex - 1)}
+              title="گام قبلی"
+              aria-label="گام قبلی"
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              disabled={activeStepIndex >= walkthrough.steps.length - 1}
+              onClick={() => onSelectStep(activeStepIndex + 1)}
+              title="گام بعدی"
+              aria-label="گام بعدی"
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <SkipBack className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onReplayStep}
+              title="تکرار همین گام"
+              aria-label="تکرار همین گام"
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-3 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoAdvance}
+                onChange={onToggleAutoAdvance}
+                className="accent-sky-600 dark:accent-sky-400 rounded"
+              />
+              <span>ادامه خودکار مسیر</span>
+            </label>
+
+            <select
+              value={voice}
+              onChange={(e) => onChangeVoice(e.target.value as VoiceOption)}
+              aria-label="انتخاب صدای گوینده"
+              className="border border-slate-200 dark:border-slate-700 rounded-md px-2 py-1 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs"
+            >
+              <option value="Kore">Kore</option>
+              <option value="Zephyr">Zephyr</option>
+              <option value="Puck">Puck</option>
+              <option value="Charon">Charon</option>
+              <option value="Fenrir">Fenrir</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

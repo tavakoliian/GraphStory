@@ -1,0 +1,135 @@
+export interface GraphNode {
+  id: string;
+  label: string;
+  title?: string;
+  community: number;
+  community_name?: string;
+  source_file?: string;
+  file_type?: string;
+  degree?: number;
+  color?: {
+    background?: string;
+    border?: string;
+  };
+}
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+  label: string;
+  title?: string;
+  width?: number;
+  confidence?: string;
+}
+
+export interface GraphLegendItem {
+  cid: number;
+  color: string;
+  label: string;
+  count: number;
+}
+
+export interface GodNodeSummary {
+  label: string;
+  edges: number;
+}
+
+export interface CommunitySummary {
+  cid: number;
+  title: string;
+  cohesion?: number;
+  nodeCount: number;
+  sampleNodes: string[];
+}
+
+export interface ParsedGraphReport {
+  projectName: string;
+  date: string;
+  summaryLines: string[];
+  godNodes: GodNodeSummary[];
+  communities: CommunitySummary[];
+  surprisingConnections: string[];
+  rawMarkdown: string;
+}
+
+export interface ParsedGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  legend: GraphLegendItem[];
+  report: ParsedGraphReport;
+}
+
+export interface LoadedProjectBundle {
+  projectFolderName: string;
+  hasGraphHtml: boolean;
+  hasGraphReport: boolean;
+  hasSourceCode: boolean;
+  isSamplePreview?: boolean;
+  graph: ParsedGraph;
+  sourceFiles: Map<string, string>;
+  totalIndexedFiles: number;
+  missingReason?: string;
+}
+
+export interface ProjectFeature {
+  id: string;
+  title: string;
+  summary: string;
+  category: string;
+  entryNodeId: string;
+  entryFile: string;
+  involvedNodeIds: string[];
+  involvedFiles: string[];
+  outcomeSummary: string;
+}
+
+export interface OverviewChapter {
+  title: string;
+  summary: string;
+}
+
+export interface ProjectAnalysisResponse {
+  projectTitle: string;
+  appSummary: string;
+  architectureHighlight: string;
+  overviewStoryScript: string;
+  overviewChapters: OverviewChapter[];
+  features: ProjectFeature[];
+}
+
+export type WalkthroughPhase = 'entry' | 'execution' | 'completion';
+
+export interface LineExplanation {
+  lineNumber: number;
+  codeLine: string;
+  explanation: string;
+}
+
+export interface WalkthroughStep {
+  stepIndex: number;
+  phase: WalkthroughPhase;
+  title: string;
+  nodeId: string;
+  fromNodeId?: string;
+  edgeLabel?: string;
+  filePath: string;
+  symbolName: string;
+  startLine: number;
+  endLine: number;
+  codeSnippet: string;
+  lineExplanations: LineExplanation[];
+  narration: string;
+}
+
+export interface FeatureWalkthrough {
+  featureId: string;
+  featureTitle: string;
+  entryPointSummary: string;
+  completionSummary: string;
+  fullAudioScript: string;
+  steps: WalkthroughStep[];
+  subgraphNodes: GraphNode[];
+  subgraphEdges: GraphEdge[];
+}
+
+export type VoiceOption = 'Kore' | 'Puck' | 'Charon' | 'Zephyr' | 'Fenrir';
