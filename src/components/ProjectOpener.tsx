@@ -1,20 +1,35 @@
 import React, { useState } from 'react';
-import { FolderOpen, AlertCircle, FileCode2, Volume2, GitBranch, Play } from 'lucide-react';
+import {
+  FolderOpen,
+  AlertCircle,
+  FileCode2,
+  Volume2,
+  GitBranch,
+  ArrowUp,
+  ArrowDown,
+} from 'lucide-react';
+import {
+  formatBytes,
+  formatEta,
+  formatTransferSpeed,
+  getUploadStageLabel,
+  type UploadProgressState,
+} from '../utils/uploadProgress';
 
 interface ProjectOpenerProps {
   isLoading: boolean;
   errorMessage: string | null;
+  uploadProgress: UploadProgressState;
   onTriggerFolderPicker: () => void;
   onFolderDrop: (dataTransfer: DataTransfer) => void;
-  onLoadSamplePreview: () => void;
 }
 
 export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
   isLoading,
   errorMessage,
+  uploadProgress,
   onTriggerFolderPicker,
   onFolderDrop,
-  onLoadSamplePreview,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
 
@@ -39,11 +54,19 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
     }
   };
 
+  const showProgressPanel =
+    isLoading ||
+    (uploadProgress.stage !== 'idle' &&
+      uploadProgress.stage !== 'error' &&
+      uploadProgress.stage !== 'done');
+
+  const remainingPercent = Math.max(0, 100 - uploadProgress.percent);
+
   return (
-    <main className="w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
-      <div className="space-y-8">
+    <main className="w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <div className="space-y-6">
         {/* Hero editorial header */}
-        <section className="max-w-3xl space-y-4">
+        <section className="max-w-3xl space-y-3">
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>تحلیل معماری Graphify</span>
             <span aria-hidden="true">·</span>
@@ -53,13 +76,13 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
           </div>
 
           <h1
-            className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-50 leading-tight"
+            className="text-2xl sm:text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-50 leading-tight"
             style={{ textWrap: 'balance' }}
           >
             پوشه پروژه را باز کنید تا داستان صوتی و مسیر اجرای قابلیت‌هایش زنده شود
           </h1>
 
-          <p className="text-base text-slate-600 dark:text-slate-300 leading-relaxed">
+          <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
             با انتخاب پوشه کامل پروژه، این ابزار هم خروجی‌های Graphify را می‌خواند و هم به سورس‌کدهای واقعی دسترسی پیدا می‌کند تا برای هر قابلیت، مسیر ورود درخواست تا خروجی نهایی را با گراف متحرک، توضیح خط‌به‌خط و صدای فارسی روایت کند.
           </p>
         </section>
@@ -67,12 +90,12 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
         {/* Mandatory Graphify folder instruction banner */}
         <section
           aria-label="راهنمای محل قرارگیری فایل‌های Graphify"
-          className="bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 rounded-xl p-5 flex items-start gap-4"
+          className="bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 rounded-xl p-4 flex items-start gap-3.5"
         >
           <div className="w-9 h-9 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
             <AlertCircle className="w-5 h-5" />
           </div>
-          <div className="space-y-1.5 text-sm leading-relaxed text-amber-950 dark:text-amber-100">
+          <div className="space-y-1 text-sm leading-relaxed text-amber-950 dark:text-amber-100">
             <p className="font-semibold">
               نکته ضروری پیش از باز کردن پوشه پروژه:
             </p>
@@ -113,13 +136,13 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`rounded-2xl border-2 border-dashed transition-colors bg-white dark:bg-slate-900 px-5 py-8 sm:p-10 text-center ${
+          className={`rounded-2xl border-2 border-dashed transition-colors bg-white dark:bg-slate-900 px-5 py-7 sm:p-8 text-center ${
             isDragging
               ? 'border-sky-500 bg-sky-50/40 dark:bg-sky-950/30'
               : 'border-slate-300 dark:border-slate-700 hover:border-slate-400 dark:hover:border-slate-600'
           }`}
         >
-          <div className="max-w-xl mx-auto space-y-6">
+          <div className="max-w-2xl mx-auto space-y-5">
             <div className="w-14 h-14 rounded-xl bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800/70 text-sky-700 dark:text-sky-400 flex items-center justify-center mx-auto">
               <FolderOpen className="w-7 h-7" />
             </div>
@@ -139,7 +162,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center justify-center gap-3">
+            <div className="flex items-center justify-center">
               <button
                 type="button"
                 disabled={isLoading}
@@ -147,27 +170,116 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                 className="inline-flex items-center gap-2.5 px-6 py-3 rounded-xl bg-sky-600 hover:bg-sky-700 dark:bg-sky-600 dark:hover:bg-sky-500 disabled:bg-sky-300 dark:disabled:bg-sky-900 dark:disabled:text-slate-300 text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
                 <FolderOpen className="w-4 h-4" />
-                <span>{isLoading ? 'در حال خواندن و تحلیل با جمینای...' : 'باز کردن پوشه پروژه'}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isLoading}
-                onClick={onLoadSamplePreview}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-sm font-medium transition-colors cursor-pointer max-w-full"
-              >
-                <Play className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
-                <span className="truncate">پیش‌نمایش سریع با گراف نمونه (cohort-004)</span>
+                <span>{isLoading ? 'در حال آپلود و تحلیل پروژه...' : 'باز کردن پوشه پروژه'}</span>
               </button>
             </div>
 
-            <div className="pt-2 text-xs text-slate-500 dark:text-slate-400 break-words">
-              <span>مسیر مورد انتظار: </span>
-              <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300 break-all">
+            {showProgressPanel && (
+              <section
+                aria-label="وضعیت آپلود و سرعت انتقال"
+                data-testid="upload-progress-panel"
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-4 sm:p-5 space-y-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {getUploadStageLabel(uploadProgress.stage)}
+                  </p>
+                  <span
+                    data-testid="upload-progress-percent"
+                    className="text-sm font-bold font-mono tabular-nums text-sky-700 dark:text-sky-400"
+                    dir="ltr"
+                  >
+                    {uploadProgress.percent}%
+                  </span>
+                </div>
+
+                <div
+                  role="progressbar"
+                  aria-label="درصد پیشرفت آپلود سورس‌کد"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={uploadProgress.percent}
+                  className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+                >
+                  <div
+                    className="w-full h-full rounded-full bg-sky-600 dark:bg-sky-500 origin-right transition-transform duration-200 ease-out"
+                    style={{ transform: `scaleX(${Math.max(0.02, uploadProgress.percent / 100)})` }}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 text-xs">
+                  <div className="space-y-1 border-t border-slate-200 dark:border-slate-800 pt-2.5">
+                    <div className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                      <ArrowUp className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>سرعت آپلود</span>
+                    </div>
+                    <p
+                      data-testid="upload-speed-value"
+                      dir="ltr"
+                      className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 text-right"
+                    >
+                      {formatTransferSpeed(uploadProgress.uploadSpeedBps)}
+                    </p>
+                  </div>
+
+                  <div className="space-y-1 border-t border-slate-200 dark:border-slate-800 pt-2.5">
+                    <div className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                      <ArrowDown className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span>سرعت دانلود</span>
+                    </div>
+                    <p
+                      data-testid="download-speed-value"
+                      dir="ltr"
+                      className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 text-right"
+                    >
+                      {formatTransferSpeed(uploadProgress.downloadSpeedBps)}
+                    </p>
+                  </div>
+
+                  <div className="space-y-1 border-t border-slate-200 dark:border-slate-800 pt-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">تکمیل‌شده</div>
+                    <p
+                      data-testid="upload-completed-value"
+                      className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100"
+                    >
+                      {uploadProgress.percent}%{' '}
+                      <span className="font-sans font-normal text-slate-500 dark:text-slate-400">
+                        {uploadProgress.stage === 'reading' && uploadProgress.totalFiles > 0
+                          ? `(${uploadProgress.processedFiles}/${uploadProgress.totalFiles} فایل)`
+                          : uploadProgress.totalUploadBytes > 0
+                            ? `(${formatBytes(uploadProgress.uploadedBytes)})`
+                            : ''}
+                      </span>
+                    </p>
+                  </div>
+
+                  <div className="space-y-1 border-t border-slate-200 dark:border-slate-800 pt-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">باقیمانده</div>
+                    <p
+                      data-testid="upload-remaining-value"
+                      className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100"
+                    >
+                      {remainingPercent}%{' '}
+                      <span className="font-sans font-normal text-slate-500 dark:text-slate-400">
+                        {uploadProgress.stage === 'uploading' && uploadProgress.remainingUploadBytes > 0
+                          ? `(${formatBytes(uploadProgress.remainingUploadBytes)} · ${formatEta(uploadProgress.etaSeconds)})`
+                          : uploadProgress.stage === 'reading' && uploadProgress.totalFiles > 0
+                            ? `(${Math.max(0, uploadProgress.totalFiles - uploadProgress.processedFiles)} فایل)`
+                            : ''}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            <div className="pt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+              <span>مسیر مورد انتظار:</span>
+              <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300 break-words sm:break-normal">
                 project-root/graphify-out/graph.html
               </code>
-              <span className="mx-2" aria-hidden="true">·</span>
-              <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300 break-all">
+              <span aria-hidden="true">·</span>
+              <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300 break-words sm:break-normal">
                 project-root/graphify-out/GRAPH_REPORT.md
               </code>
             </div>

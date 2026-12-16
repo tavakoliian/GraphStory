@@ -4,8 +4,18 @@ import { buildProjectDigestForAI } from './utils/graphifyParser';
 import {
   loadProjectFromDataTransfer,
   loadProjectFromFileList,
-  loadSamplePreviewBundle,
+  type FolderReadProgress,
 } from './utils/projectFolderReader';
+import {
+  computeReadingProgress,
+  INITIAL_UPLOAD_PROGRESS,
+  type UploadProgressState,
+} from './utils/uploadProgress';
+import {
+  measureDownloadSpeedBps,
+  measureUploadSpeedBps,
+  uploadProjectDigestWithProgress,
+} from './utils/uploadClient';
 import {
   applyThemeToDocument,
   loadInitialTheme,
@@ -26,6 +36,7 @@ export default function App() {
   const [analysis, setAnalysis] = useState<ProjectAnalysisResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState>(INITIAL_UPLOAD_PROGRESS);
   const [voice, setVoice] = useState<VoiceOption>('Kore');
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
 
@@ -38,73 +49,91 @@ export default function App() {
     setTheme((prev) => toggleThemeMode(prev));
   };
 
-  const analyzeLoadedBundle = async (loaded: LoadedProjectBundle) => {
-    const digest = buildProjectDigestForAI(
-      loaded.graph,
-      Array.from(loaded.sourceFiles.keys())
-    );
+  const runFolderPipeline = async (
+    loader: (onReadProgress: (p: FolderReadProgress) => void) => Promise<LoadedProjectBundle>
+  ) => {
+    setIsLoading(true);
+    setErrorMessage(null);
+    let latestState: UploadProgressState = {
+      ...INITIAL_UPLOAD_PROGRESS,
+      stage: 'reading',
+      percent: 4,
+    };
+    setUploadProgress(latestState);
 
-    const res = await fetch('/api/analyze-project', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        digest,
-        hasSourceCode: loaded.hasSourceCode,
-      }),
+    const networkProbePromise = Promise.all([
+      measureDownloadSpeedBps(),
+      measureUploadSpeedBps(),
+    ]).then(([dlSpeed, upSpeed]) => {
+      if (dlSpeed > 0 || upSpeed > 0) {
+        latestState = {
+          ...latestState,
+          downloadSpeedBps: dlSpeed > 0 ? dlSpeed : latestState.downloadSpeedBps,
+          uploadSpeedBps: upSpeed > 0 ? upSpeed : latestState.uploadSpeedBps,
+        };
+        setUploadProgress(latestState);
+      }
+      return { dlSpeed, upSpeed };
     });
 
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'خطا در تحلیل گراف پروژه با جمینای');
-    }
+    try {
+      const loaded = await loader((readInfo) => {
+        latestState = {
+          ...latestState,
+          stage: 'reading',
+          percent: computeReadingProgress(readInfo.processedFiles, readInfo.totalFiles),
+          processedFiles: readInfo.processedFiles,
+          totalFiles: readInfo.totalFiles,
+        };
+        setUploadProgress(latestState);
+      });
 
-    setBundle(loaded);
-    setAnalysis(data as ProjectAnalysisResponse);
-    setActiveTab('overview');
+      const { dlSpeed, upSpeed } = await networkProbePromise;
+      if (dlSpeed > 0 && latestState.downloadSpeedBps === 0) {
+        latestState = { ...latestState, downloadSpeedBps: dlSpeed };
+      }
+      if (upSpeed > 0 && latestState.uploadSpeedBps === 0) {
+        latestState = { ...latestState, uploadSpeedBps: upSpeed };
+      }
+
+      const digest = buildProjectDigestForAI(
+        loaded.graph,
+        Array.from(loaded.sourceFiles.keys())
+      );
+
+      const data = await uploadProjectDigestWithProgress(
+        {
+          digest,
+          hasSourceCode: loaded.hasSourceCode,
+        },
+        latestState,
+        (nextState) => {
+          latestState = nextState;
+          setUploadProgress(nextState);
+        }
+      );
+
+      setBundle(loaded);
+      setAnalysis(data);
+      setActiveTab('overview');
+    } catch (err) {
+      setUploadProgress({ ...latestState, stage: 'error' });
+      setErrorMessage(err instanceof Error ? err.message : 'خطا در خواندن یا تحلیل پوشه پروژه');
+      setActiveTab('opener');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    setIsLoading(true);
-    setErrorMessage(null);
-    try {
-      const loaded = await loadProjectFromFileList(files);
-      await analyzeLoadedBundle(loaded);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'خطا در خواندن پوشه پروژه');
-      setActiveTab('opener');
-    } finally {
-      setIsLoading(false);
-      e.target.value = '';
-    }
+    await runFolderPipeline((onProgress) => loadProjectFromFileList(files, onProgress));
+    e.target.value = '';
   };
 
   const handleFolderDrop = async (dataTransfer: DataTransfer) => {
-    setIsLoading(true);
-    setErrorMessage(null);
-    try {
-      const loaded = await loadProjectFromDataTransfer(dataTransfer);
-      await analyzeLoadedBundle(loaded);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'خطا در خواندن پوشه رهاشده');
-      setActiveTab('opener');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleLoadSamplePreview = async () => {
-    setIsLoading(true);
-    setErrorMessage(null);
-    try {
-      const loaded = await loadSamplePreviewBundle();
-      await analyzeLoadedBundle(loaded);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'خطا در بارگذاری پروژه نمونه');
-    } finally {
-      setIsLoading(false);
-    }
+    await runFolderPipeline((onProgress) => loadProjectFromDataTransfer(dataTransfer, onProgress));
   };
 
   const triggerFolderPicker = () => {
@@ -136,9 +165,9 @@ export default function App() {
         <ProjectOpener
           isLoading={isLoading}
           errorMessage={errorMessage}
+          uploadProgress={uploadProgress}
           onTriggerFolderPicker={triggerFolderPicker}
           onFolderDrop={handleFolderDrop}
-          onLoadSamplePreview={handleLoadSamplePreview}
         />
       ) : activeTab === 'overview' ? (
         <OverviewStoryPlayer

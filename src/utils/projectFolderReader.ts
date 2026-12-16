@@ -85,7 +85,17 @@ function stripRootDirectory(paths: Array<{ path: string; file: File }>): {
   return { rootName, entries };
 }
 
-export async function loadProjectFromFileList(fileList: FileList | File[]): Promise<LoadedProjectBundle> {
+export interface FolderReadProgress {
+  processedFiles: number;
+  totalFiles: number;
+  processedBytes: number;
+  totalBytes: number;
+}
+
+export async function loadProjectFromFileList(
+  fileList: FileList | File[],
+  onProgress?: (progress: FolderReadProgress) => void
+): Promise<LoadedProjectBundle> {
   const rawList: Array<{ path: string; file: File }> = [];
   for (let i = 0; i < fileList.length; i++) {
     const file = fileList[i];
@@ -94,7 +104,7 @@ export async function loadProjectFromFileList(fileList: FileList | File[]): Prom
     rawList.push({ path: relPath, file });
   }
 
-  return buildBundleFromEntries(rawList);
+  return buildBundleFromEntries(rawList, onProgress);
 }
 
 async function traverseDropEntry(
@@ -136,7 +146,8 @@ async function traverseDropEntry(
 }
 
 export async function loadProjectFromDataTransfer(
-  dataTransfer: DataTransfer
+  dataTransfer: DataTransfer,
+  onProgress?: (progress: FolderReadProgress) => void
 ): Promise<LoadedProjectBundle> {
   const items = Array.from(dataTransfer.items || []);
   const collected: Array<{ path: string; file: File }> = [];
@@ -149,14 +160,15 @@ export async function loadProjectFromDataTransfer(
   }
 
   if (collected.length === 0 && dataTransfer.files.length > 0) {
-    return loadProjectFromFileList(dataTransfer.files);
+    return loadProjectFromFileList(dataTransfer.files, onProgress);
   }
 
-  return buildBundleFromEntries(collected);
+  return buildBundleFromEntries(collected, onProgress);
 }
 
 async function buildBundleFromEntries(
-  rawEntries: Array<{ path: string; file: File }>
+  rawEntries: Array<{ path: string; file: File }>,
+  onProgress?: (progress: FolderReadProgress) => void
 ): Promise<LoadedProjectBundle> {
   const { rootName, entries } = stripRootDirectory(rawEntries);
 
@@ -190,16 +202,41 @@ async function buildBundleFromEntries(
     .filter((e) => isReadableSourceFile(e.relPath, e.file.size))
     .slice(0, MAX_TOTAL_INDEXED_FILES);
 
-  await Promise.all(
-    codeCandidates.map(async (entry) => {
-      try {
-        const text = await entry.file.text();
-        sourceFiles.set(entry.relPath, text);
-      } catch {
-        // Skip unreadable files quietly
-      }
-    })
-  );
+  const totalFiles = codeCandidates.length;
+  const totalBytes = codeCandidates.reduce((sum, entry) => sum + entry.file.size, 0);
+  let processedFiles = 0;
+  let processedBytes = 0;
+
+  onProgress?.({
+    processedFiles,
+    totalFiles,
+    processedBytes,
+    totalBytes,
+  });
+
+  const CHUNK_SIZE = 30;
+  for (let i = 0; i < codeCandidates.length; i += CHUNK_SIZE) {
+    const chunk = codeCandidates.slice(i, i + CHUNK_SIZE);
+    await Promise.all(
+      chunk.map(async (entry) => {
+        try {
+          const text = await entry.file.text();
+          sourceFiles.set(entry.relPath, text);
+        } catch {
+          // Skip unreadable files quietly
+        } finally {
+          processedFiles += 1;
+          processedBytes += entry.file.size;
+        }
+      })
+    );
+    onProgress?.({
+      processedFiles,
+      totalFiles,
+      processedBytes,
+      totalBytes,
+    });
+  }
 
   return {
     projectFolderName: rootName,
@@ -209,35 +246,6 @@ async function buildBundleFromEntries(
     graph,
     sourceFiles,
     totalIndexedFiles: sourceFiles.size,
-  };
-}
-
-export async function loadSamplePreviewBundle(): Promise<LoadedProjectBundle> {
-  const [htmlRes, mdRes] = await Promise.all([
-    fetch('/assets/aistudio/graph_09132db0.html'),
-    fetch('/assets/aistudio/GRAPH_REPORT_7f77b3e2.md'),
-  ]);
-
-  if (!htmlRes.ok || !mdRes.ok) {
-    throw new Error('امکان بارگذاری فایل‌های نمونه وجود ندارد.');
-  }
-
-  const [graphHtmlText, graphReportText] = await Promise.all([
-    htmlRes.text(),
-    mdRes.text(),
-  ]);
-
-  const graph = parseGraphifyFiles(graphHtmlText, graphReportText);
-
-  return {
-    projectFolderName: graph.report.projectName || 'cohort-004-project',
-    hasGraphHtml: true,
-    hasGraphReport: true,
-    hasSourceCode: false,
-    isSamplePreview: true,
-    graph,
-    sourceFiles: new Map(),
-    totalIndexedFiles: 0,
   };
 }
 

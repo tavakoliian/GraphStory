@@ -96,12 +96,31 @@ function splitSpeechChunks(text: string, maxChars = 1100): string[] {
   return chunks.length > 0 ? chunks : [cleaned.slice(0, maxChars)];
 }
 
+const NETWORK_PROBE_PAYLOAD = Buffer.alloc(32 * 1024, "g");
+
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     hasApiKey: Boolean(getGeminiApiKey()),
   });
 });
+
+app.get("/api/network-probe", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.setHeader("Content-Length", String(NETWORK_PROBE_PAYLOAD.length));
+  res.send(NETWORK_PROBE_PAYLOAD);
+});
+
+app.post(
+  "/api/network-probe",
+  express.raw({ type: "application/octet-stream", limit: "256kb" }),
+  (req, res) => {
+    const receivedBytes = Buffer.isBuffer(req.body) ? req.body.length : 0;
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, receivedBytes });
+  }
+);
 
 app.post("/api/analyze-project", async (req, res) => {
   try {
