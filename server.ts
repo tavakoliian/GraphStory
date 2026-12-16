@@ -3,7 +3,12 @@ import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
-import { extractFriendlyGeminiError, sanitizeApiKey } from "./serverHelpers.ts";
+import {
+  extractFriendlyGeminiError,
+  sanitizeApiKey,
+  sanitizeDigestForAI,
+  sanitizeFeaturePayload,
+} from "./serverHelpers.ts";
 
 if (fs.existsSync(path.resolve(process.cwd(), ".env"))) {
   dotenv.config({ path: ".env", override: true, quiet: true });
@@ -101,10 +106,12 @@ app.get("/api/health", (_req, res) => {
 app.post("/api/analyze-project", async (req, res) => {
   try {
     const { digest, hasSourceCode } = req.body ?? {};
-    if (!digest) {
+    if (!digest || typeof digest !== "object") {
       res.status(400).json({ error: "اطلاعات گراف پروژه ارسال نشده است." });
       return;
     }
+
+    const sanitizedDigest = sanitizeDigestForAI(digest as Record<string, unknown>);
 
     const prompt = [
       "شما یک معمار ارشد نرم‌افزار و قصه‌گوی فنی هستید که پروژه‌های نرم‌افزاری را به زبان فارسی روان، داستانی و آموزشی توضیح می‌دهید.",
@@ -126,7 +133,7 @@ app.post("/api/analyze-project", async (req, res) => {
         : "توجه: کاربر فعلاً در حالت پیش‌نمایش بدون سورس‌کد کامل است.",
       "",
       "داده گراف پروژه:",
-      JSON.stringify(digest),
+      JSON.stringify(sanitizedDigest),
     ].join("\n");
 
     const interaction = await ai.interactions.create({
@@ -228,16 +235,27 @@ app.post("/api/analyze-feature", async (req, res) => {
       return;
     }
 
-    const hasRealFiles = sourceFiles && Object.keys(sourceFiles).length > 0;
+    const sanitized = sanitizeFeaturePayload({
+      feature,
+      subgraphNodes,
+      subgraphEdges: Array.isArray(subgraphEdges) ? subgraphEdges : [],
+      sourceFiles,
+    });
+    const cleanFeature = sanitized.feature as { title?: string; summary?: string };
+    const cleanSubgraphNodes = sanitized.subgraphNodes;
+    const cleanSubgraphEdges = sanitized.subgraphEdges;
+    const cleanSourceFiles = sanitized.sourceFiles;
 
-    const compactNodes = subgraphNodes.map((n: Record<string, unknown>) => ({
+    const hasRealFiles = Object.keys(cleanSourceFiles).length > 0;
+
+    const compactNodes = cleanSubgraphNodes.map((n: Record<string, unknown>) => ({
       id: n.id,
       label: n.label,
       source_file: n.source_file,
       degree: n.degree,
     }));
 
-    const compactEdges = (Array.isArray(subgraphEdges) ? subgraphEdges : []).map(
+    const compactEdges = cleanSubgraphEdges.map(
       (e: Record<string, unknown>) => ({
         from: e.from,
         to: e.to,
@@ -247,7 +265,7 @@ app.post("/api/analyze-feature", async (req, res) => {
 
     const prompt = [
       `پروژه: ${projectName || "نامشخص"}`,
-      `قابلیت انتخاب‌شده: ${feature.title} — ${feature.summary}`,
+      `قابلیت انتخاب‌شده: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
       "",
       "وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی و کاملاً دقیق از مسیر اجرای این قابلیت است. مسیر باید در ۴ تا ۷ گام مرتب از لحظه ورود درخواست تا پایان اجرا چیده شود:",
       "- گام اول حتماً با phase برابر 'entry' باشد: دقیقاً توضیح دهد درخواست کجا وارد می‌شود (route، endpoint، action/loader، یا کامپوننت UI).",
@@ -269,7 +287,7 @@ app.post("/api/analyze-feature", async (req, res) => {
       JSON.stringify(compactEdges),
       "",
       hasRealFiles ? "سورس‌کد واقعی فایل‌های مرتبط (با شماره خط):" : "",
-      hasRealFiles ? JSON.stringify(sourceFiles) : "",
+      hasRealFiles ? JSON.stringify(cleanSourceFiles) : "",
     ]
       .filter(Boolean)
       .join("\n");
@@ -361,8 +379,8 @@ app.post("/api/analyze-feature", async (req, res) => {
     const parsed = JSON.parse(rawText);
     res.json({
       ...parsed,
-      subgraphNodes,
-      subgraphEdges: subgraphEdges ?? [],
+      subgraphNodes: cleanSubgraphNodes,
+      subgraphEdges: cleanSubgraphEdges,
     });
   } catch (err) {
     const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());

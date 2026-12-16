@@ -8,6 +8,7 @@ import type {
   ParsedGraphReport,
   ProjectFeature,
 } from '../types/graphify';
+import { hasIgnoredDirSegment, shouldIgnorePath } from './pathFilter';
 
 /**
  * Extracts a JSON array literal assigned to a JS variable in Graphify's graph.html
@@ -146,8 +147,13 @@ export function parseGraphReportMarkdown(md: string): ParsedGraphReport {
 }
 
 export function parseGraphifyFiles(graphHtml: string, reportMd: string): ParsedGraph {
-  const rawNodes = extractJsArrayLiteral<GraphNode>(graphHtml, 'RAW_NODES');
-  const rawEdges = extractJsArrayLiteral<GraphEdge>(graphHtml, 'RAW_EDGES');
+  const rawNodes = extractJsArrayLiteral<GraphNode>(graphHtml, 'RAW_NODES').filter(
+    (n) => !(n.source_file && hasIgnoredDirSegment(n.source_file))
+  );
+  const validNodeIds = new Set(rawNodes.map((n) => n.id));
+  const rawEdges = extractJsArrayLiteral<GraphEdge>(graphHtml, 'RAW_EDGES').filter(
+    (e) => validNodeIds.has(e.from) && validNodeIds.has(e.to)
+  );
   let legend: GraphLegendItem[] = [];
   try {
     legend = extractJsArrayLiteral<GraphLegendItem>(graphHtml, 'LEGEND');
@@ -173,10 +179,12 @@ export function buildProjectDigestForAI(
   graph: ParsedGraph,
   indexedFilePaths: string[]
 ) {
+  const cleanIndexedPaths = indexedFilePaths.filter((p) => !shouldIgnorePath(p));
+
   const codeNodes = graph.nodes.filter(
     (n) =>
       n.source_file &&
-      !n.source_file.includes('node_modules') &&
+      !shouldIgnorePath(n.source_file) &&
       !n.source_file.endsWith('.json')
   );
 
@@ -222,18 +230,28 @@ export function buildProjectDigestForAI(
       label: e.label,
     }));
 
+  const isIgnoredReportText = (text: string) =>
+    hasIgnoredDirSegment(text) || /(?:^|[\s`"'(])node_modules(?:[\\/]|$)/.test(text);
+
   return {
     projectName: graph.report.projectName,
     totalNodes: graph.nodes.length,
     totalEdges: graph.edges.length,
-    totalSourceFilesIndexed: indexedFilePaths.length,
+    totalSourceFilesIndexed: cleanIndexedPaths.length,
     summaryLines: graph.report.summaryLines,
-    godNodes: graph.report.godNodes.slice(0, 12),
-    communities: graph.report.communities.slice(0, 20),
-    surprisingConnections: graph.report.surprisingConnections.slice(0, 8),
+    godNodes: graph.report.godNodes.filter((g) => !isIgnoredReportText(g.label)).slice(0, 12),
+    communities: graph.report.communities
+      .map((c) => ({
+        ...c,
+        sampleNodes: c.sampleNodes.filter((sample) => !isIgnoredReportText(sample)),
+      }))
+      .slice(0, 20),
+    surprisingConnections: graph.report.surprisingConnections
+      .filter((conn) => !isIgnoredReportText(conn))
+      .slice(0, 8),
     rankedFiles,
     keyEdges,
-    sampleIndexedPaths: indexedFilePaths.slice(0, 90),
+    sampleIndexedPaths: cleanIndexedPaths.slice(0, 90),
   };
 }
 
@@ -248,11 +266,15 @@ export function extractFeatureSubgraph(
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
   const seedIds = new Set<string>();
 
-  if (feature.entryNodeId && nodeMap.has(feature.entryNodeId)) {
-    seedIds.add(feature.entryNodeId);
+  const entryNode = feature.entryNodeId ? nodeMap.get(feature.entryNodeId) : undefined;
+  if (entryNode && !(entryNode.source_file && shouldIgnorePath(entryNode.source_file))) {
+    seedIds.add(entryNode.id);
   }
   for (const id of feature.involvedNodeIds) {
-    if (nodeMap.has(id)) seedIds.add(id);
+    const node = nodeMap.get(id);
+    if (node && !(node.source_file && shouldIgnorePath(node.source_file))) {
+      seedIds.add(id);
+    }
   }
 
   if (feature.involvedFiles.length > 0 || feature.entryFile) {
@@ -261,7 +283,7 @@ export function extractFeatureSubgraph(
       ...feature.involvedFiles,
     ]);
     for (const node of graph.nodes) {
-      if (node.source_file) {
+      if (node.source_file && !shouldIgnorePath(node.source_file)) {
         for (const tf of targetFiles) {
           if (node.source_file === tf || node.source_file.endsWith(tf) || tf.endsWith(node.source_file)) {
             seedIds.add(node.id);
@@ -276,7 +298,12 @@ export function extractFeatureSubgraph(
   // Fallback: match by label keywords if still empty
   if (seedIds.size === 0) {
     const highest = [...graph.nodes]
-      .filter((n) => n.source_file && !n.source_file.endsWith('.json'))
+      .filter(
+        (n) =>
+          n.source_file &&
+          !shouldIgnorePath(n.source_file) &&
+          !n.source_file.endsWith('.json')
+      )
       .sort((a, b) => (b.degree ?? 0) - (a.degree ?? 0))
       .slice(0, 4);
     for (const n of highest) seedIds.add(n.id);
@@ -322,7 +349,7 @@ export function extractFeatureSubgraph(
       const nextId = edge.from === current.id ? edge.to : edge.from;
       const nextNode = nodeMap.get(nextId);
       if (!nextNode) continue;
-      if (nextNode.source_file?.endsWith('package.json')) continue;
+      if (nextNode.source_file && (shouldIgnorePath(nextNode.source_file) || nextNode.source_file.endsWith('package.json'))) continue;
 
       if (!selectedIds.has(nextId)) {
         selectedIds.add(nextId);

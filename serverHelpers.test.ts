@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractFriendlyGeminiError, sanitizeApiKey } from './serverHelpers.ts';
+import {
+  extractFriendlyGeminiError,
+  sanitizeApiKey,
+  sanitizeDigestForAI,
+  sanitizeFeaturePayload,
+} from './serverHelpers.ts';
 
 test('sanitizeApiKey trims whitespace, strips matching quotes, and rejects placeholders', () => {
   assert.equal(sanitizeApiKey('  "AIzaTest123"  '), 'AIzaTest123');
@@ -35,4 +40,97 @@ test('extractFriendlyGeminiError distinguishes missing key, location block, inva
     'AIzaKey'
   );
   assert.equal(busy.status, 503);
+});
+
+test('sanitizeDigestForAI strips node_modules entries from files, edges, paths, and reports', () => {
+  const cleaned = sanitizeDigestForAI({
+    projectName: 'demo',
+    rankedFiles: [
+      { file: 'src/app.ts', score: 50, symbols: [{ id: 'app_init', label: 'init', degree: 3 }] },
+      {
+        file: 'node_modules/react/index.js',
+        score: 99,
+        symbols: [{ id: 'nm_react', label: 'React', degree: 40 }],
+      },
+      {
+        file: 'packages/web\\node_modules\\vite\\client.js',
+        score: 10,
+        symbols: [{ id: 'nm_vite', label: 'Vite', degree: 4 }],
+      },
+    ],
+    keyEdges: [
+      { from: 'app_init', to: 'src_db', label: 'calls' },
+      { from: 'app_init', to: 'nm_react', label: 'imports' },
+      { from: 'nm_vite', to: 'app_init', label: 'calls' },
+    ],
+    sampleIndexedPaths: [
+      'src/app.ts',
+      'src/node_modules_helper.ts',
+      'node_modules/lodash/index.js',
+      'apps/api/node_modules/zod/index.ts',
+    ],
+    godNodes: [
+      { label: 'src/app.ts:init', edges: 10 },
+      { label: 'node_modules/react/index.js', edges: 80 },
+    ],
+    surprisingConnections: [
+      'src/app.ts -> src/db.ts',
+      'node_modules/pkg/index.js -> src/app.ts',
+    ],
+    communities: [
+      {
+        cid: 0,
+        title: 'Core',
+        nodeCount: 2,
+        sampleNodes: ['app.ts', 'node_modules/react/index.js'],
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    cleaned.rankedFiles.map((f) => f.file),
+    ['src/app.ts']
+  );
+  assert.deepEqual(cleaned.keyEdges, [{ from: 'app_init', to: 'src_db', label: 'calls' }]);
+  assert.deepEqual(cleaned.sampleIndexedPaths, ['src/app.ts', 'src/node_modules_helper.ts']);
+  assert.deepEqual(cleaned.godNodes, [{ label: 'src/app.ts:init', edges: 10 }]);
+  assert.deepEqual(cleaned.surprisingConnections, ['src/app.ts -> src/db.ts']);
+  assert.deepEqual(cleaned.communities[0].sampleNodes, ['app.ts']);
+});
+
+test('sanitizeFeaturePayload strips node_modules nodes, edges, feature refs, and sourceFiles', () => {
+  const cleaned = sanitizeFeaturePayload({
+    feature: {
+      id: 'auth',
+      title: 'Auth',
+      summary: 'Login flow',
+      entryNodeId: 'n1',
+      entryFile: 'src/auth.ts',
+      involvedFiles: ['src/auth.ts', 'node_modules/jose/index.js'],
+      involvedNodeIds: ['n1', 'nm1'],
+    },
+    subgraphNodes: [
+      { id: 'n1', label: 'login', source_file: 'src/auth.ts', degree: 5 },
+      { id: 'n2', label: 'verifyUser', source_file: 'src/db.ts', degree: 3 },
+      { id: 'nm1', label: 'SignJWT', source_file: 'node_modules/jose/index.js', degree: 12 },
+    ],
+    subgraphEdges: [
+      { from: 'n1', to: 'n2', label: 'calls' },
+      { from: 'n1', to: 'nm1', label: 'imports' },
+    ],
+    sourceFiles: {
+      'src/auth.ts': '1: export function login() {}',
+      'node_modules/jose/index.js': '1: export class SignJWT {}',
+      'packages\\api\\node_modules\\zod\\index.ts': '1: export const z = {}',
+    },
+  });
+
+  assert.deepEqual(
+    cleaned.subgraphNodes.map((n) => (n as { id: string }).id),
+    ['n1', 'n2']
+  );
+  assert.deepEqual(cleaned.subgraphEdges, [{ from: 'n1', to: 'n2', label: 'calls' }]);
+  assert.deepEqual(Object.keys(cleaned.sourceFiles), ['src/auth.ts']);
+  assert.deepEqual((cleaned.feature as { involvedFiles: string[] }).involvedFiles, ['src/auth.ts']);
+  assert.deepEqual((cleaned.feature as { involvedNodeIds: string[] }).involvedNodeIds, ['n1']);
 });

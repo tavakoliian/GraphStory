@@ -1,26 +1,11 @@
 import type { GraphNode, LoadedProjectBundle, ProjectFeature } from '../types/graphify';
 import { parseGraphifyFiles } from './graphifyParser';
-
-const IGNORED_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '.next',
-  '.nuxt',
-  '.svelte-kit',
-  'dist',
-  'build',
-  'out',
-  '.turbo',
-  '.cache',
-  'coverage',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'target',
-  'vendor',
-  '.idea',
-  '.vscode',
-]);
+import {
+  IGNORED_DIRS,
+  hasIgnoredDirSegment,
+  normalizePathSlashes,
+  shouldIgnorePath,
+} from './pathFilter';
 
 const CODE_EXTENSIONS = new Set([
   '.ts',
@@ -57,23 +42,6 @@ const CODE_EXTENSIONS = new Set([
 const MAX_FILE_SIZE_BYTES = 180_000;
 const MAX_TOTAL_INDEXED_FILES = 1500;
 
-function shouldIgnorePath(relativePath: string): boolean {
-  const parts = relativePath.split('/').filter(Boolean);
-  for (let i = 0; i < parts.length - 1; i++) {
-    if (IGNORED_DIRS.has(parts[i])) return true;
-  }
-  const fileName = parts[parts.length - 1] ?? '';
-  if (
-    fileName === 'package-lock.json' ||
-    fileName === 'pnpm-lock.yaml' ||
-    fileName === 'yarn.lock' ||
-    fileName === 'bun.lockb'
-  ) {
-    return true;
-  }
-  return false;
-}
-
 function isReadableSourceFile(filePath: string, size: number): boolean {
   if (size > MAX_FILE_SIZE_BYTES || size === 0) return false;
   if (shouldIgnorePath(filePath)) return false;
@@ -86,7 +54,7 @@ function isReadableSourceFile(filePath: string, size: number): boolean {
 }
 
 function normalizeRelativePath(rawPath: string): string {
-  return rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  return normalizePathSlashes(rawPath);
 }
 
 /**
@@ -118,10 +86,13 @@ function stripRootDirectory(paths: Array<{ path: string; file: File }>): {
 }
 
 export async function loadProjectFromFileList(fileList: FileList | File[]): Promise<LoadedProjectBundle> {
-  const rawList = Array.from(fileList).map((file) => ({
-    path: file.webkitRelativePath || file.name,
-    file,
-  }));
+  const rawList: Array<{ path: string; file: File }> = [];
+  for (let i = 0; i < fileList.length; i++) {
+    const file = fileList[i];
+    const relPath = file.webkitRelativePath || file.name;
+    if (hasIgnoredDirSegment(relPath)) continue;
+    rawList.push({ path: relPath, file });
+  }
 
   return buildBundleFromEntries(rawList);
 }
@@ -132,11 +103,12 @@ async function traverseDropEntry(
   out: Array<{ path: string; file: File }>
 ): Promise<void> {
   if (entry.isFile) {
+    const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (hasIgnoredDirSegment(fullPath)) return;
     const fileEntry = entry as FileSystemFileEntry;
     const file = await new Promise<File>((resolve, reject) =>
       fileEntry.file(resolve, reject)
     );
-    const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
     out.push({ path: fullPath, file });
   } else if (entry.isDirectory) {
     if (IGNORED_DIRS.has(entry.name)) return;
@@ -318,6 +290,7 @@ export function collectFeatureSourceContext(
 
   for (const fileCandidate of candidateFiles) {
     if (Object.keys(result).length >= 10 || totalChars >= MAX_TOTAL_CHARS) break;
+    if (shouldIgnorePath(fileCandidate)) continue;
     const resolved = resolveSourceFileContent(fileCandidate, sourceFiles);
     if (!resolved) continue;
 
