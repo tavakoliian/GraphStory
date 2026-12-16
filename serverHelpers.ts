@@ -529,3 +529,176 @@ export function stripMarkdownJsonFences(raw: string): string {
   return trimmed;
 }
 
+/**
+ * Extracts the first complete JSON object `{ ... }` from model output,
+ * handling markdown code fences and any prose before/after the JSON payload.
+ */
+export function extractJsonObjectText(raw: string): string {
+  const stripped = stripMarkdownJsonFences(raw);
+  if (stripped.startsWith("{") && stripped.endsWith("}")) {
+    return stripped;
+  }
+
+  // Check if there is an inner fenced JSON block anywhere in the response
+  const innerFence = stripped.match(/```(?:json)?\s*\n?(\{[\s\S]*\})\s*\n?```/i);
+  const candidate = innerFence?.[1]?.trim() || stripped;
+
+  const firstBrace = candidate.indexOf("{");
+  if (firstBrace === -1) {
+    return candidate;
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = firstBrace; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return candidate.slice(firstBrace, i + 1).trim();
+      }
+    }
+  }
+
+  return candidate.slice(firstBrace).trim();
+}
+
+export interface ParsedSseDelta {
+  textDelta?: string;
+  thinkingDelta?: string;
+  errorMessage?: string;
+  done?: boolean;
+}
+
+function flattenContentParts(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+        return (part as { text: string }).text;
+      }
+      return "";
+    })
+    .join("");
+}
+
+export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
+  const trimmed = dataStr.trim();
+  if (!trimmed) return {};
+  if (trimmed === "[DONE]") return { done: true };
+
+  let parsed: {
+    error?: { message?: string } | string;
+    choices?: Array<{
+      delta?: {
+        content?: unknown;
+        reasoning?: string | null;
+        reasoning_content?: string | null;
+      };
+      message?: {
+        content?: unknown;
+      };
+    }>;
+  };
+
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {};
+  }
+
+  if (parsed?.error) {
+    const errMsg =
+      typeof parsed.error === "string"
+        ? parsed.error
+        : parsed.error?.message || "خطای نامشخص در استریم OpenAI";
+    return { errorMessage: errMsg };
+  }
+
+  const choice = parsed?.choices?.[0];
+  const delta = choice?.delta;
+  const reasoning = delta?.reasoning_content || delta?.reasoning;
+  const thinkingDelta =
+    typeof reasoning === "string" && reasoning.trim()
+      ? reasoning.trim().slice(0, 140)
+      : undefined;
+
+  const textDelta =
+    flattenContentParts(delta?.content) || flattenContentParts(choice?.message?.content);
+
+  return {
+    ...(thinkingDelta ? { thinkingDelta } : {}),
+    ...(textDelta ? { textDelta } : {}),
+  };
+}
+
+export function parseAnthropicSseDataLine(dataStr: string): ParsedSseDelta {
+  const trimmed = dataStr.trim();
+  if (!trimmed) return {};
+  if (trimmed === "[DONE]") return { done: true };
+
+  let evt: {
+    type?: string;
+    delta?: { type?: string; text?: string; thinking?: string };
+    content_block?: { type?: string; text?: string; thinking?: string };
+    error?: { message?: string } | string;
+  };
+
+  try {
+    evt = JSON.parse(trimmed);
+  } catch {
+    return {};
+  }
+
+  if (evt?.type === "error" || evt?.error) {
+    const errMsg =
+      typeof evt.error === "string"
+        ? evt.error
+        : evt.error?.message || "خطای نامشخص در استریم Anthropic";
+    return { errorMessage: errMsg };
+  }
+
+  if (evt?.type === "message_stop") {
+    return { done: true };
+  }
+
+  if (evt?.type === "content_block_start" && evt.content_block) {
+    if (evt.content_block.type === "text" && typeof evt.content_block.text === "string" && evt.content_block.text) {
+      return { textDelta: evt.content_block.text };
+    }
+    if (evt.content_block.type === "thinking" && typeof evt.content_block.thinking === "string" && evt.content_block.thinking) {
+      return { thinkingDelta: evt.content_block.thinking.trim().slice(0, 140) || undefined };
+    }
+  }
+
+  if (evt?.type === "content_block_delta" && evt.delta) {
+    if (evt.delta.type === "thinking_delta" && typeof evt.delta.thinking === "string") {
+      return { thinkingDelta: evt.delta.thinking.trim().slice(0, 140) || undefined };
+    }
+    if (evt.delta.type === "text_delta" && typeof evt.delta.text === "string") {
+      return { textDelta: evt.delta.text };
+    }
+  }
+
+  return {};
+}
+

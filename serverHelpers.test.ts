@@ -167,6 +167,9 @@ test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChap
 });
 
 import {
+  extractJsonObjectText,
+  parseAnthropicSseDataLine,
+  parseOpenAiSseDataLine,
   parseProviderModelsResponse,
   stripMarkdownJsonFences,
   validateAndNormalizeProviderBaseUrl,
@@ -239,8 +242,83 @@ test('parseProviderModelsResponse parses Gemini, OpenAI, and Anthropic model pay
   ]);
 });
 
-test('stripMarkdownJsonFences extracts inner JSON safely', () => {
+test('stripMarkdownJsonFences and extractJsonObjectText extract JSON even with prose around it', () => {
   assert.equal(stripMarkdownJsonFences('```json\n{"ok":true}\n```'), '{"ok":true}');
   assert.equal(stripMarkdownJsonFences('{"ok":true}'), '{"ok":true}');
+
+  const withProse =
+    'در ادامه تحلیل JSON آمده است:\n```json\n{"projectTitle": "دمو", "meta": {"braces": "{}"}}\n```\nامیدوارم مفید باشد.';
+  assert.equal(
+    extractJsonObjectText(withProse),
+    '{"projectTitle": "دمو", "meta": {"braces": "{}"}}'
+  );
+
+  const rawProseWithoutFence = 'Here is the result: {"a": 1, "b": {"c": "x}"}} Thanks!';
+  assert.equal(extractJsonObjectText(rawProseWithoutFence), '{"a": 1, "b": {"c": "x}"}}');
 });
+
+test('parseOpenAiSseDataLine parses deltas, reasoning, array content, [DONE], and inline errors', () => {
+  assert.deepEqual(parseOpenAiSseDataLine('[DONE]'), { done: true });
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        choices: [{ delta: { reasoning_content: 'بررسی گراف', content: '{"a":' } }],
+      })
+    ),
+    { thinkingDelta: 'بررسی گراف', textDelta: '{"a":' }
+  );
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        choices: [{ delta: { content: [{ type: 'text', text: '1}' }] } }],
+      })
+    ),
+    { textDelta: '1}' }
+  );
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(JSON.stringify({ error: { message: 'Model overloaded' } })),
+    { errorMessage: 'Model overloaded' }
+  );
+});
+
+test('parseAnthropicSseDataLine parses text/thinking deltas, message_stop, and ALL SSE error events', () => {
+  assert.deepEqual(parseAnthropicSseDataLine(JSON.stringify({ type: 'message_stop' })), {
+    done: true,
+  });
+
+  assert.deepEqual(
+    parseAnthropicSseDataLine(
+      JSON.stringify({
+        type: 'content_block_delta',
+        delta: { type: 'thinking_delta', thinking: 'تحلیل فایل ورودی' },
+      })
+    ),
+    { thinkingDelta: 'تحلیل فایل ورودی' }
+  );
+
+  assert.deepEqual(
+    parseAnthropicSseDataLine(
+      JSON.stringify({
+        type: 'content_block_delta',
+        delta: { type: 'text_delta', text: '{"projectTitle":"Test"}' },
+      })
+    ),
+    { textDelta: '{"projectTitle":"Test"}' }
+  );
+
+  // Critical regression test: errors without the word "Anthropic" must NEVER be swallowed
+  assert.deepEqual(
+    parseAnthropicSseDataLine(
+      JSON.stringify({
+        type: 'error',
+        error: { type: 'overloaded_error', message: 'Overloaded' },
+      })
+    ),
+    { errorMessage: 'Overloaded' }
+  );
+});
+
 

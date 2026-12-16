@@ -59,6 +59,12 @@ export function uploadProjectDigestWithProgress(
 ): Promise<ProjectAnalysisResponse> {
   const payloadString = JSON.stringify(payloadObject);
   const payloadTotalBytes = new Blob([payloadString]).size;
+  const providerLabel =
+    payloadObject.providerConfig?.provider === 'openai'
+      ? 'OpenAI'
+      : payloadObject.providerConfig?.provider === 'anthropic'
+        ? 'Anthropic'
+        : 'جمینای';
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -130,7 +136,7 @@ export function uploadProjectDigestWithProgress(
               percent: 100,
             });
           } else if (msg.type === 'error') {
-            streamError = msg.error || 'خطا در تحلیل گراف پروژه با جمینای';
+            streamError = msg.error || `خطا در تحلیل گراف پروژه با ${providerLabel}`;
           } else if (!msg.type && typeof msg.projectTitle === 'string') {
             // Fallback for plain JSON response
             finalResult = msg as unknown as ProjectAnalysisResponse;
@@ -216,7 +222,7 @@ export function uploadProjectDigestWithProgress(
       }
 
       if (xhr.status < 200 || xhr.status >= 300) {
-        let errorMsg = 'خطا در تحلیل گراف پروژه با جمینای';
+        let errorMsg = `خطا در تحلیل گراف پروژه با ${providerLabel}`;
         try {
           const parsedErr = xhr.responseText ? JSON.parse(xhr.responseText) : {};
           if (typeof parsedErr?.error === 'string' && parsedErr.error) {
@@ -243,7 +249,7 @@ export function uploadProjectDigestWithProgress(
 
       if (!finalResult) {
         emitUpload({ stage: 'error' });
-        reject(new Error('پاسخ معتبری از استریم جمینای دریافت نشد.'));
+        reject(new Error(`پاسخ معتبری از استریم ${providerLabel} دریافت نشد.`));
         return;
       }
 

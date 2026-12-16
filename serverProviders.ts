@@ -1,9 +1,11 @@
 import { GoogleGenAI } from "@google/genai";
 import {
   extractFriendlyGeminiError,
+  extractJsonObjectText,
+  parseAnthropicSseDataLine,
+  parseOpenAiSseDataLine,
   parseProviderModelsResponse,
   sanitizeApiKey,
-  stripMarkdownJsonFences,
   validateAndNormalizeProviderBaseUrl,
   type NormalizedProviderModel,
   type ServerAiProviderId,
@@ -131,16 +133,22 @@ export function formatProviderRuntimeError(
     return extractFriendlyGeminiError(err, apiKey);
   }
   const msg = err instanceof Error ? err.message : String(err);
+  const label = provider === "openai" ? "OpenAI" : "Anthropic";
   if (!apiKey) {
-    const label = provider === "openai" ? "OpenAI" : "Anthropic";
     return {
       status: 400,
       message: `کلید API برای سرویس ${label} تنظیم نشده است. از بخش تنظیمات (Settings) در بالای صفحه کلید خود را وارد کنید.`,
     };
   }
+  if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|network/i.test(msg)) {
+    return {
+      status: 502,
+      message: `برقراری ارتباط با سرویس ${label} ناموفق بود. Base URL و اتصال اینترنت را بررسی کنید. (${msg})`,
+    };
+  }
   return {
     status: 500,
-    message: msg,
+    message: msg.startsWith("خطا") ? msg : `خطا در ارتباط با ${label}: ${msg}`,
   };
 }
 
@@ -222,6 +230,205 @@ export async function checkProviderAndFetchModels(input: {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function readSseLinesFromBody(
+  body: ReadableStream<Uint8Array>,
+  isAborted: () => boolean,
+  onLine: (trimmedLine: string) => boolean | void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let lineBuf = "";
+  let stopEarly = false;
+
+  try {
+    while (!isAborted() && !stopEarly) {
+      const { done, value } = await reader.read();
+      if (done) {
+        lineBuf += decoder.decode();
+        break;
+      }
+      lineBuf += decoder.decode(value, { stream: true });
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() ?? "";
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (onLine(trimmed) === false) {
+          stopEarly = true;
+          break;
+        }
+      }
+    }
+
+    if (!isAborted() && !stopEarly && lineBuf.trim()) {
+      for (const rawLine of lineBuf.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (onLine(trimmed) === false) break;
+      }
+    }
+  } finally {
+    if (isAborted() || stopEarly) {
+      reader.cancel().catch(() => undefined);
+    }
+  }
+}
+
+function extractOpenAiMessageText(payload: unknown): string {
+  const rec = payload as {
+    error?: { message?: string } | string;
+    choices?: Array<{
+      message?: { content?: unknown };
+      text?: unknown;
+    }>;
+  } | null;
+
+  if (rec?.error) {
+    const msg = typeof rec.error === "string" ? rec.error : rec.error.message || "خطای نامشخص OpenAI";
+    throw new Error(msg);
+  }
+
+  const content = rec?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  if (typeof rec?.choices?.[0]?.text === "string") {
+    return rec.choices[0].text;
+  }
+  return "";
+}
+
+function extractAnthropicMessageText(payload: unknown): string {
+  const rec = payload as {
+    error?: { message?: string } | string;
+    content?: Array<{ type?: string; text?: string }>;
+  } | null;
+
+  if (rec?.error) {
+    const msg =
+      typeof rec.error === "string" ? rec.error : rec.error.message || "خطای نامشخص Anthropic";
+    throw new Error(msg);
+  }
+
+  if (!Array.isArray(rec?.content)) return "";
+  return rec.content
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
+    .map((b) => b.text as string)
+    .join("");
+}
+
+function parseProviderJsonResponse(rawText: string, providerLabel: string): unknown {
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    const snippet = rawText.slice(0, 120).trim();
+    throw new Error(
+      `پاسخ دریافتی از ${providerLabel} فرمت JSON معتبر نداشت. آدرس Base URL و وضعیت سرویس را بررسی کنید.${snippet ? ` (${snippet})` : ""}`
+    );
+  }
+}
+
+async function sendOpenAiChatRequest(params: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  fullSystem: string;
+  prompt: string;
+  stream: boolean;
+}): Promise<Response> {
+  const makeRequest = (useJsonFormat: boolean) =>
+    fetch(`${params.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        "Content-Type": "application/json",
+        Accept: params.stream ? "text/event-stream, application/json" : "application/json",
+      },
+      body: JSON.stringify({
+        model: params.model,
+        ...(params.stream ? { stream: true } : {}),
+        ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+        messages: [
+          { role: "system", content: params.fullSystem },
+          { role: "user", content: params.prompt },
+        ],
+      }),
+    });
+
+  let res = await makeRequest(true);
+  if (!res.ok && res.status === 400) {
+    const errText = await res.text().catch(() => "");
+    if (/response_format|json_object|unsupported|not supported/i.test(errText)) {
+      res = await makeRequest(false);
+    } else {
+      throw new Error(formatHttpProviderError("openai", res.status, errText).message);
+    }
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(formatHttpProviderError("openai", res.status, errText).message);
+  }
+
+  return res;
+}
+
+async function sendAnthropicMessageRequest(params: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  fullSystem: string;
+  prompt: string;
+  stream: boolean;
+}): Promise<Response> {
+  const defaultMaxTokens = /claude-3-(?:opus|sonnet|haiku)-2024/i.test(params.model) ? 4096 : 8192;
+
+  const makeRequest = (maxTokens: number) =>
+    fetch(`${params.baseUrl}/messages`, {
+      method: "POST",
+      headers: {
+        "x-api-key": params.apiKey,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        accept: params.stream ? "text/event-stream, application/json" : "application/json",
+      },
+      body: JSON.stringify({
+        model: params.model,
+        max_tokens: maxTokens,
+        ...(params.stream ? { stream: true } : {}),
+        system: params.fullSystem,
+        messages: [{ role: "user", content: params.prompt }],
+      }),
+    });
+
+  let res = await makeRequest(defaultMaxTokens);
+  if (!res.ok && res.status === 400 && defaultMaxTokens > 4096) {
+    const errText = await res.text().catch(() => "");
+    if (/max_tokens/i.test(errText)) {
+      res = await makeRequest(4096);
+    } else {
+      throw new Error(formatHttpProviderError("anthropic", res.status, errText).message);
+    }
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(formatHttpProviderError("anthropic", res.status, errText).message);
+  }
+
+  return res;
 }
 
 export async function streamProjectAnalysisAcrossProviders(params: {
@@ -320,7 +527,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
           }
         }
       }
-      return stripMarkdownJsonFences(accumulated);
+      return extractJsonObjectText(accumulated);
     }
 
     // Standard Gemini API models (e.g., gemini-2.5-flash, gemini-2.5-pro, gemini-3-*)
@@ -365,7 +572,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         onTextChunk(chunk.text);
       }
     }
-    return stripMarkdownJsonFences(accumulated);
+    return extractJsonObjectText(accumulated);
   }
 
   if (!execConfig.apiKey) {
@@ -376,139 +583,127 @@ export async function streamProjectAnalysisAcrossProviders(params: {
 
   if (execConfig.provider === "openai") {
     onStartThinking();
-    const res = await fetch(`${execConfig.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${execConfig.apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: execConfig.model,
-        stream: true,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: fullSystem },
-          { role: "user", content: prompt },
-        ],
-      }),
+    const res = await sendOpenAiChatRequest({
+      baseUrl: execConfig.baseUrl,
+      apiKey: execConfig.apiKey,
+      model: execConfig.model,
+      fullSystem,
+      prompt,
+      stream: true,
     });
 
-    if (!res.ok || !res.body) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(formatHttpProviderError("openai", res.status, errText).message);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let lineBuf = "";
+    const contentType = res.headers.get("content-type") || "";
     let accumulated = "";
 
-    while (!isAborted()) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      lineBuf += decoder.decode(value, { stream: true });
-      const lines = lineBuf.split(/\r?\n/);
-      lineBuf = lines.pop() ?? "";
+    if (contentType.includes("application/json") || !res.body) {
+      const rawJson = await res.text();
+      const parsedPayload = parseProviderJsonResponse(rawJson, "OpenAI");
+      const directText = extractOpenAiMessageText(parsedPayload);
+      if (directText) {
+        accumulated = directText;
+        onTextChunk(directText);
+      }
+    } else {
+      await readSseLinesFromBody(res.body, isAborted, (trimmed) => {
+        if (!trimmed.startsWith("data:")) return;
+        const delta = parseOpenAiSseDataLine(trimmed.slice(5));
+        if (delta.errorMessage) {
+          throw new Error(delta.errorMessage);
+        }
+        if (delta.thinkingDelta) {
+          onThoughtHint(delta.thinkingDelta);
+        }
+        if (delta.textDelta) {
+          accumulated += delta.textDelta;
+          onTextChunk(delta.textDelta);
+        }
+        if (delta.done) {
+          return false;
+        }
+      });
 
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr || dataStr === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(dataStr) as {
-            choices?: Array<{
-              delta?: {
-                content?: string | null;
-                reasoning?: string | null;
-                reasoning_content?: string | null;
-              };
-            }>;
-          };
-          const delta = parsed.choices?.[0]?.delta;
-          const reasoning = delta?.reasoning_content || delta?.reasoning;
-          if (typeof reasoning === "string" && reasoning) {
-            onThoughtHint(reasoning.trim().slice(0, 140) || undefined);
-          }
-          if (typeof delta?.content === "string" && delta.content) {
-            accumulated += delta.content;
-            onTextChunk(delta.content);
-          }
-        } catch {
-          // Ignore partial SSE JSON lines
+      // Automatic non-streaming fallback if stream returned empty (e.g. proxy dropped SSE)
+      if (!accumulated.trim() && !isAborted()) {
+        const fallbackRes = await sendOpenAiChatRequest({
+          baseUrl: execConfig.baseUrl,
+          apiKey: execConfig.apiKey,
+          model: execConfig.model,
+          fullSystem,
+          prompt,
+          stream: false,
+        });
+        const rawJson = await fallbackRes.text();
+        const directText = extractOpenAiMessageText(parseProviderJsonResponse(rawJson, "OpenAI"));
+        if (directText) {
+          accumulated = directText;
+          onTextChunk(directText);
         }
       }
     }
 
-    return stripMarkdownJsonFences(accumulated);
+    return extractJsonObjectText(accumulated);
   }
 
-  // Anthropic Messages API (streaming SSE)
+  // Anthropic Messages API (streaming SSE + automatic non-streaming fallback)
   onStartThinking();
-  const res = await fetch(`${execConfig.baseUrl}/messages`, {
-    method: "POST",
-    headers: {
-      "x-api-key": execConfig.apiKey,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model: execConfig.model,
-      max_tokens: 8192,
-      stream: true,
-      system: fullSystem,
-      messages: [{ role: "user", content: prompt }],
-    }),
+  const res = await sendAnthropicMessageRequest({
+    baseUrl: execConfig.baseUrl,
+    apiKey: execConfig.apiKey,
+    model: execConfig.model,
+    fullSystem,
+    prompt,
+    stream: true,
   });
 
-  if (!res.ok || !res.body) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(formatHttpProviderError("anthropic", res.status, errText).message);
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let lineBuf = "";
+  const contentType = res.headers.get("content-type") || "";
   let accumulated = "";
 
-  while (!isAborted()) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    lineBuf += decoder.decode(value, { stream: true });
-    const lines = lineBuf.split(/\r?\n/);
-    lineBuf = lines.pop() ?? "";
+  if (contentType.includes("application/json") || !res.body) {
+    const rawJson = await res.text();
+    const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
+    if (directText) {
+      accumulated = directText;
+      onTextChunk(directText);
+    }
+  } else {
+    await readSseLinesFromBody(res.body, isAborted, (trimmed) => {
+      if (!trimmed.startsWith("data:")) return;
+      const delta = parseAnthropicSseDataLine(trimmed.slice(5));
+      if (delta.errorMessage) {
+        throw new Error(delta.errorMessage);
+      }
+      if (delta.thinkingDelta) {
+        onThoughtHint(delta.thinkingDelta);
+      }
+      if (delta.textDelta) {
+        accumulated += delta.textDelta;
+        onTextChunk(delta.textDelta);
+      }
+      if (delta.done) {
+        return false;
+      }
+    });
 
-    for (const rawLine of lines) {
-      const trimmed = rawLine.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const dataStr = trimmed.slice(5).trim();
-      if (!dataStr) continue;
-      try {
-        const evt = JSON.parse(dataStr) as {
-          type?: string;
-          delta?: { type?: string; text?: string; thinking?: string };
-          error?: { message?: string };
-        };
-        if (evt.type === "error") {
-          throw new Error(evt.error?.message || "خطا در استریم Anthropic");
-        }
-        if (evt.type === "content_block_delta" && evt.delta) {
-          if (evt.delta.type === "thinking_delta" && typeof evt.delta.thinking === "string") {
-            onThoughtHint(evt.delta.thinking.trim().slice(0, 140) || undefined);
-          } else if (evt.delta.type === "text_delta" && typeof evt.delta.text === "string") {
-            accumulated += evt.delta.text;
-            onTextChunk(evt.delta.text);
-          }
-        }
-      } catch (innerErr) {
-        if (innerErr instanceof Error && innerErr.message.includes("Anthropic")) {
-          throw innerErr;
-        }
+    // Automatic non-streaming fallback if stream returned empty (e.g. proxy dropped SSE)
+    if (!accumulated.trim() && !isAborted()) {
+      const fallbackRes = await sendAnthropicMessageRequest({
+        baseUrl: execConfig.baseUrl,
+        apiKey: execConfig.apiKey,
+        model: execConfig.model,
+        fullSystem,
+        prompt,
+        stream: false,
+      });
+      const rawJson = await fallbackRes.text();
+      const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
+      if (directText) {
+        accumulated = directText;
+        onTextChunk(directText);
       }
     }
   }
 
-  return stripMarkdownJsonFences(accumulated);
+  return extractJsonObjectText(accumulated);
 }
 
 export async function generateFeatureWalkthroughAcrossProviders(params: {
@@ -541,7 +736,7 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
         },
         store: false,
       });
-      return stripMarkdownJsonFences(interaction.output_text ?? "");
+      return extractJsonObjectText(interaction.output_text ?? "");
     }
 
     const response = await client.models.generateContent({
@@ -553,7 +748,7 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
         responseJsonSchema: schema,
       },
     });
-    return stripMarkdownJsonFences(response.text ?? "");
+    return extractJsonObjectText(response.text ?? "");
   }
 
   if (!execConfig.apiKey) {
@@ -563,53 +758,28 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
   const fullSystem = buildJsonSchemaSystemPrompt(systemInstruction, schema);
 
   if (execConfig.provider === "openai") {
-    const res = await fetch(`${execConfig.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${execConfig.apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: execConfig.model,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: fullSystem },
-          { role: "user", content: prompt },
-        ],
-      }),
+    const res = await sendOpenAiChatRequest({
+      baseUrl: execConfig.baseUrl,
+      apiKey: execConfig.apiKey,
+      model: execConfig.model,
+      fullSystem,
+      prompt,
+      stream: false,
     });
     const rawText = await res.text();
-    if (!res.ok) {
-      throw new Error(formatHttpProviderError("openai", res.status, rawText).message);
-    }
-    const parsed = JSON.parse(rawText) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    return stripMarkdownJsonFences(parsed.choices?.[0]?.message?.content ?? "");
+    return extractJsonObjectText(extractOpenAiMessageText(parseProviderJsonResponse(rawText, "OpenAI")));
   }
 
   // Anthropic Messages API
-  const res = await fetch(`${execConfig.baseUrl}/messages`, {
-    method: "POST",
-    headers: {
-      "x-api-key": execConfig.apiKey,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model: execConfig.model,
-      max_tokens: 8192,
-      system: fullSystem,
-      messages: [{ role: "user", content: prompt }],
-    }),
+  const res = await sendAnthropicMessageRequest({
+    baseUrl: execConfig.baseUrl,
+    apiKey: execConfig.apiKey,
+    model: execConfig.model,
+    fullSystem,
+    prompt,
+    stream: false,
   });
   const rawText = await res.text();
-  if (!res.ok) {
-    throw new Error(formatHttpProviderError("anthropic", res.status, rawText).message);
-  }
-  const parsed = JSON.parse(rawText) as {
-    content?: Array<{ type?: string; text?: string }>;
-  };
-  const textBlock = parsed.content?.find((b) => b.type === "text" && typeof b.text === "string");
-  return stripMarkdownJsonFences(textBlock?.text ?? "");
+  return extractJsonObjectText(extractAnthropicMessageText(parseProviderJsonResponse(rawText, "Anthropic")));
 }
+

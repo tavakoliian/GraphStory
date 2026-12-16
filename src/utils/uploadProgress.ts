@@ -154,7 +154,7 @@ export function getAiAnalysisStageLabel(ai: AiAnalysisProgressState): string {
     return 'تحلیل معماری با هوش مصنوعی تکمیل شد';
   }
   if (ai.phase === 'connecting') {
-    return 'در حال اتصال به جمینای و ارسال ساختار گراف...';
+    return 'در حال اتصال به مدل هوش مصنوعی و ارسال ساختار گراف...';
   }
   if (ai.phase === 'thinking') {
     return 'هوش مصنوعی در حال استدلال روی معماری و وابستگی‌های پروژه است...';

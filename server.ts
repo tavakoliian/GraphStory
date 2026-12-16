@@ -277,8 +277,10 @@ app.post("/api/analyze-project", async (req, res) => {
     };
 
     let clientClosed = false;
-    req.on("close", () => {
-      clientClosed = true;
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        clientClosed = true;
+      }
     });
 
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
@@ -403,7 +405,19 @@ app.post("/api/analyze-project", async (req, res) => {
       return;
     }
 
-    const parsed = JSON.parse(finalText);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(finalText);
+    } catch {
+      const providerLabel =
+        execProvider === "openai" ? "OpenAI" : execProvider === "anthropic" ? "Anthropic" : "Gemini";
+      writeEvent({
+        type: "error",
+        error: `خروجی مدل ${providerLabel} ساختار JSON کامل و معتبری نداشت یا به‌علت محدودیت توکن نیمه‌کاره ماند. لطفاً مدل دیگری انتخاب کنید یا دوباره تلاش کنید.`,
+      });
+      res.end();
+      return;
+    }
     writeEvent({
       type: "progress",
       snapshot: {
