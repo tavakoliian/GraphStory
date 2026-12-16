@@ -6,9 +6,12 @@ import {
   loadProjectFromFileList,
   type FolderReadProgress,
 } from './utils/projectFolderReader';
+import type { ReasoningLevel } from './utils/reasoningPlans';
 import {
-  computeReadingProgress,
+  INITIAL_AI_PROGRESS,
   INITIAL_UPLOAD_PROGRESS,
+  computeReadingProgress,
+  type AiAnalysisProgressState,
   type UploadProgressState,
 } from './utils/uploadProgress';
 import {
@@ -36,7 +39,9 @@ export default function App() {
   const [analysis, setAnalysis] = useState<ProjectAnalysisResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [reasoningLevel, setReasoningLevel] = useState<ReasoningLevel>('medium');
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState>(INITIAL_UPLOAD_PROGRESS);
+  const [aiProgress, setAiProgress] = useState<AiAnalysisProgressState>(INITIAL_AI_PROGRESS);
   const [voice, setVoice] = useState<VoiceOption>('Kore');
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
 
@@ -52,8 +57,11 @@ export default function App() {
   const runFolderPipeline = async (
     loader: (onReadProgress: (p: FolderReadProgress) => void) => Promise<LoadedProjectBundle>
   ) => {
+    const selectedLevel = reasoningLevel;
     setIsLoading(true);
     setErrorMessage(null);
+    setAiProgress(INITIAL_AI_PROGRESS);
+
     let latestState: UploadProgressState = {
       ...INITIAL_UPLOAD_PROGRESS,
       stage: 'reading',
@@ -98,18 +106,23 @@ export default function App() {
 
       const digest = buildProjectDigestForAI(
         loaded.graph,
-        Array.from(loaded.sourceFiles.keys())
+        Array.from(loaded.sourceFiles.keys()),
+        selectedLevel
       );
 
       const data = await uploadProjectDigestWithProgress(
         {
           digest,
           hasSourceCode: loaded.hasSourceCode,
+          reasoningLevel: selectedLevel,
         },
         latestState,
         (nextState) => {
           latestState = nextState;
           setUploadProgress(nextState);
+        },
+        (nextAi) => {
+          setAiProgress(nextAi);
         }
       );
 
@@ -165,7 +178,10 @@ export default function App() {
         <ProjectOpener
           isLoading={isLoading}
           errorMessage={errorMessage}
+          reasoningLevel={reasoningLevel}
           uploadProgress={uploadProgress}
+          aiProgress={aiProgress}
+          onChangeReasoningLevel={setReasoningLevel}
           onTriggerFolderPicker={triggerFolderPicker}
           onFolderDrop={handleFolderDrop}
         />
@@ -182,6 +198,7 @@ export default function App() {
           bundle={bundle}
           analysis={analysis}
           voice={voice}
+          reasoningLevel={reasoningLevel}
           isDark={theme === 'dark'}
           onChangeVoice={setVoice}
           onOpenOverviewStory={() => setActiveTab('overview')}

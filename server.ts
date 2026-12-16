@@ -5,10 +5,16 @@ import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
 import {
   extractFriendlyGeminiError,
+  extractStreamedAnalysisProgress,
   sanitizeApiKey,
   sanitizeDigestForAI,
   sanitizeFeaturePayload,
+  type AiStreamPhase,
 } from "./serverHelpers.ts";
+import {
+  getReasoningPlan,
+  normalizeReasoningLevel,
+} from "./src/utils/reasoningPlans.ts";
 
 if (fs.existsSync(path.resolve(process.cwd(), ".env"))) {
   dotenv.config({ path: ".env", override: true, quiet: true });
@@ -124,20 +130,23 @@ app.post(
 
 app.post("/api/analyze-project", async (req, res) => {
   try {
-    const { digest, hasSourceCode } = req.body ?? {};
+    const { digest, hasSourceCode, reasoningLevel } = req.body ?? {};
     if (!digest || typeof digest !== "object") {
       res.status(400).json({ error: "اطلاعات گراف پروژه ارسال نشده است." });
       return;
     }
 
+    const level = normalizeReasoningLevel(reasoningLevel);
+    const plan = getReasoningPlan(level);
     const sanitizedDigest = sanitizeDigestForAI(digest as Record<string, unknown>);
 
     const prompt = [
       "شما یک معمار ارشد نرم‌افزار و قصه‌گوی فنی هستید که پروژه‌های نرم‌افزاری را به زبان فارسی روان، داستانی و آموزشی توضیح می‌دهید.",
+      `راهنمای پلن انتخاب‌شده (${plan.title} - ${plan.levelLabel}): ${plan.systemHint}`,
       "بر اساس داده‌های ساختاریافته زیر که از خروجی ابزار Graphify استخراج شده‌اند:",
-      "۱. یک داستان کلی و جذاب (overviewStoryScript) به زبان فارسی بنویسید که مخصوص تبدیل به صدا (TTS) باشد؛ بنابراین از علامت‌های مارک‌داون، بکتیک، کدنویسی یا خط تیره تزیینی استفاده نکنید و جمله‌ها را روان، شنیدنی و پیوسته بنویسید تا گوینده آن را مانند روایت یک مستند فنی درباره هدف و کارکرد اپلیکیشن بخواند (حدود ۱۸۰ تا ۲۶۰ کلمه).",
-      "۲. بخش‌های اصلی داستان را در ۳ تا ۵ فصل کوتاه (overviewChapters) دسته‌بندی کنید.",
-      "۳. فهرستی از ۶ تا ۱۰ قابلیت کلیدی و واقعی (features) این اپلیکیشن استخراج کنید (بر اساس routeها، action/loaderها، سرویس‌ها و هاب‌های گراف). برای هر قابلیت:",
+      `۱. یک داستان کلی و جذاب (overviewStoryScript) به زبان فارسی بنویسید که مخصوص تبدیل به صدا (TTS) باشد؛ بنابراین از علامت‌های مارک‌داون، بکتیک، کدنویسی یا خط تیره تزیینی استفاده نکنید و جمله‌ها را روان، شنیدنی و پیوسته بنویسید تا گوینده آن را مانند روایت یک مستند فنی درباره هدف و کارکرد اپلیکیشن بخواند (حدود ${plan.storyWordRange}).`,
+      `۲. بخش‌های اصلی داستان را در ${plan.chaptersRange} دسته‌بندی کنید (overviewChapters).`,
+      `۳. فهرستی از ${plan.featuresRange} واقعی این اپلیکیشن استخراج کنید (features — بر اساس routeها، action/loaderها، سرویس‌ها و هاب‌های گراف). برای هر قابلیت:`,
       "   - id یکتا و انگلیسی کوتاه",
       "   - title فارسی شفاف و کاربردی",
       "   - summary توضیح یک‌خطی فارسی",
@@ -155,13 +164,19 @@ app.post("/api/analyze-project", async (req, res) => {
       JSON.stringify(sanitizedDigest),
     ].join("\n");
 
-    const interaction = await ai.interactions.create({
+    let clientClosed = false;
+    req.on("close", () => {
+      clientClosed = true;
+    });
+
+    const stream = await ai.interactions.create({
       model: "gemini-4-hydrogen",
       input: prompt,
       system_instruction:
         "همیشه فقط خروجی JSON معتبر مطابق schema برگردان. همه متون توضیحی باید به زبان فارسی استاندارد، دقیق، داستانی و قابل فهم باشند و دقیقاً بر پایه فایل‌ها و گره‌های واقعی پروژه استوار باشند.",
       generation_config: {
-        thinking_level: "medium",
+        thinking_level: level,
+        thinking_summaries: "auto",
       },
       response_format: {
         type: "text",
@@ -229,30 +244,187 @@ app.post("/api/analyze-project", async (req, res) => {
           ],
         },
       },
+      stream: true,
       store: false,
     });
 
-    const rawText = interaction.output_text?.trim();
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`${JSON.stringify(payload)}\n`);
+    };
+
+    let phase: AiStreamPhase = "connecting";
+    let thinkingCount = 0;
+    let accumulatedText = "";
+    let lastEmitAt = 0;
+    let lastFeaturesCount = 0;
+    let lastTitleFound = false;
+    let lastStoryFound = false;
+    let lastThoughtHint: string | undefined;
+
+    writeEvent({
+      type: "progress",
+      snapshot: extractStreamedAnalysisProgress("", "connecting", 0),
+    });
+
+    const heartbeat = setInterval(() => {
+      if (clientClosed || phase === "generating") return;
+      phase = "thinking";
+      thinkingCount += 1;
+      writeEvent({
+        type: "progress",
+        snapshot: extractStreamedAnalysisProgress(
+          accumulatedText,
+          phase,
+          thinkingCount,
+          lastThoughtHint
+        ),
+      });
+    }, 1200);
+
+    try {
+      for await (const event of stream) {
+        if (clientClosed) break;
+
+        if (event.event_type === "error") {
+          const errObj = event as { error?: { message?: string } };
+          throw new Error(errObj.error?.message || "خطای استریم مدل جمینای");
+        }
+
+        if (event.event_type === "step.start" && phase === "connecting") {
+          phase = "thinking";
+          writeEvent({
+            type: "progress",
+            snapshot: extractStreamedAnalysisProgress(
+              accumulatedText,
+              phase,
+              thinkingCount,
+              lastThoughtHint
+            ),
+          });
+        } else if (event.event_type === "step.delta") {
+          const delta = event.delta;
+          if (delta.type === "thought_summary" || delta.type === "thought_signature") {
+            phase = "thinking";
+            thinkingCount += 1;
+            if (
+              delta.type === "thought_summary" &&
+              delta.content &&
+              typeof delta.content === "object" &&
+              "text" in delta.content &&
+              typeof delta.content.text === "string" &&
+              delta.content.text.trim()
+            ) {
+              lastThoughtHint = delta.content.text.trim().slice(0, 140);
+            }
+            const now = Date.now();
+            if (now - lastEmitAt >= 150) {
+              lastEmitAt = now;
+              writeEvent({
+                type: "progress",
+                snapshot: extractStreamedAnalysisProgress(
+                  accumulatedText,
+                  phase,
+                  thinkingCount,
+                  lastThoughtHint
+                ),
+              });
+            }
+          } else if (delta.type === "text" && delta.text) {
+            phase = "generating";
+            accumulatedText += delta.text;
+            const snapshot = extractStreamedAnalysisProgress(
+              accumulatedText,
+              phase,
+              thinkingCount,
+              lastThoughtHint
+            );
+            const now = Date.now();
+            const milestoneChanged =
+              snapshot.discoveredFeaturesCount > lastFeaturesCount ||
+              snapshot.hasTitle !== lastTitleFound ||
+              snapshot.hasStory !== lastStoryFound;
+
+            if (milestoneChanged || now - lastEmitAt >= 140) {
+              lastEmitAt = now;
+              lastFeaturesCount = snapshot.discoveredFeaturesCount;
+              lastTitleFound = snapshot.hasTitle;
+              lastStoryFound = snapshot.hasStory;
+              writeEvent({ type: "progress", snapshot });
+            }
+          }
+        } else if (event.event_type === "interaction.completed") {
+          if (!accumulatedText.trim() && Array.isArray(event.interaction.steps)) {
+            const fallbackParts: string[] = [];
+            for (const step of event.interaction.steps) {
+              if (step.type === "model_output" && Array.isArray(step.content)) {
+                for (const item of step.content) {
+                  if (item.type === "text" && typeof item.text === "string") {
+                    fallbackParts.push(item.text);
+                  }
+                }
+              }
+            }
+            const fallbackText = fallbackParts.join("").trim();
+            if (fallbackText) {
+              accumulatedText = fallbackText;
+            }
+          }
+        }
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
+
+    if (clientClosed) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    const rawText = accumulatedText.trim();
     if (!rawText) {
-      res.status(502).json({ error: "پاسخ متنی از مدل جمینای دریافت نشد." });
+      writeEvent({ type: "error", error: "پاسخ متنی از مدل جمینای دریافت نشد." });
+      res.end();
       return;
     }
 
     const parsed = JSON.parse(rawText);
-    res.json(parsed);
+    writeEvent({
+      type: "progress",
+      snapshot: {
+        ...extractStreamedAnalysisProgress(rawText, "generating", thinkingCount, lastThoughtHint),
+        percent: 100,
+      },
+    });
+    writeEvent({ type: "result", data: parsed });
+    res.end();
   } catch (err) {
     const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
-    res.status(friendly.status).json({ error: friendly.message });
+    if (!res.headersSent) {
+      res.status(friendly.status).json({ error: friendly.message });
+    } else if (!res.writableEnded) {
+      res.write(`${JSON.stringify({ type: "error", error: friendly.message })}\n`);
+      res.end();
+    }
   }
 });
 
 app.post("/api/analyze-feature", async (req, res) => {
   try {
-    const { projectName, feature, subgraphNodes, subgraphEdges, sourceFiles } = req.body ?? {};
+    const { projectName, feature, subgraphNodes, subgraphEdges, sourceFiles, reasoningLevel } =
+      req.body ?? {};
     if (!feature || !Array.isArray(subgraphNodes)) {
       res.status(400).json({ error: "اطلاعات قابلیت یا زیرگراف ارسال نشده است." });
       return;
     }
+
+    const level = normalizeReasoningLevel(reasoningLevel);
+    const plan = getReasoningPlan(level);
 
     const sanitized = sanitizeFeaturePayload({
       feature,
@@ -285,8 +457,9 @@ app.post("/api/analyze-feature", async (req, res) => {
     const prompt = [
       `پروژه: ${projectName || "نامشخص"}`,
       `قابلیت انتخاب‌شده: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
+      `سطح استدلال انتخابی (${plan.title}): ${plan.systemHint}`,
       "",
-      "وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی و کاملاً دقیق از مسیر اجرای این قابلیت است. مسیر باید در ۴ تا ۷ گام مرتب از لحظه ورود درخواست تا پایان اجرا چیده شود:",
+      `وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی و کاملاً دقیق از مسیر اجرای این قابلیت است. مسیر باید در ${plan.walkthroughStepsRange} مرتب از لحظه ورود درخواست تا پایان اجرا چیده شود:`,
       "- گام اول حتماً با phase برابر 'entry' باشد: دقیقاً توضیح دهد درخواست کجا وارد می‌شود (route، endpoint، action/loader، یا کامپوننت UI).",
       "- گام‌های میانی با phase برابر 'execution' باشند: نشان دهند کدام توابع/سرویس‌ها پشت هم صدا زده می‌شوند و چه کدی اجرا می‌شود.",
       "- گام آخر حتماً با phase برابر 'completion' باشد: نشان دهد در پایان کار چه اتفاقی می‌افتد (پاسخ HTTP، ثبت در دیتابیس، تغییر وضعیت UI یا ریدایرکت).",
@@ -317,7 +490,7 @@ app.post("/api/analyze-feature", async (req, res) => {
       system_instruction:
         "فقط JSON ساختاریافته مطابق schema برگردان. توضیحات فارسی باید آموزشی، دقیق، صمیمی و منطبق بر خطوط کد واقعی و گره‌های Graphify باشد.",
       generation_config: {
-        thinking_level: "medium",
+        thinking_level: level,
       },
       response_format: {
         type: "text",

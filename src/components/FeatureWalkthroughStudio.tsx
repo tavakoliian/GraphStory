@@ -17,6 +17,7 @@ import type {
 } from '../types/graphify';
 import { extractFeatureSubgraph } from '../utils/graphifyParser';
 import { collectFeatureSourceContext } from '../utils/projectFolderReader';
+import type { ReasoningLevel } from '../utils/reasoningPlans';
 import { AnimatedFlowGraph } from './AnimatedFlowGraph';
 import { SynchronizedCodePanel } from './SynchronizedCodePanel';
 
@@ -24,6 +25,7 @@ interface FeatureWalkthroughStudioProps {
   bundle: LoadedProjectBundle;
   analysis: ProjectAnalysisResponse;
   voice: VoiceOption;
+  reasoningLevel: ReasoningLevel;
   isDark: boolean;
   onChangeVoice: (voice: VoiceOption) => void;
   onOpenOverviewStory: () => void;
@@ -33,6 +35,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   bundle,
   analysis,
   voice,
+  reasoningLevel,
   isDark,
   onChangeVoice,
   onOpenOverviewStory,
@@ -152,6 +155,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             subgraphNodes,
             subgraphEdges,
             sourceFiles: sourceContext,
+            reasoningLevel,
           }),
         });
 

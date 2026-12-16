@@ -3,13 +3,29 @@ export type UploadStage =
   | 'reading'
   | 'uploading'
   | 'analyzing'
-  | 'downloading'
   | 'done'
   | 'error';
 
+export type AiStreamPhase = 'connecting' | 'thinking' | 'generating' | 'done';
+
+export interface AiAnalysisProgressState {
+  phase: AiStreamPhase;
+  percent: number;
+  streamedChars: number;
+  projectTitle?: string;
+  hasTitle: boolean;
+  hasSummary: boolean;
+  hasStory: boolean;
+  hasChapters: boolean;
+  hasFeatures: boolean;
+  discoveredFeaturesCount: number;
+  discoveredFeatureTitles: string[];
+  thoughtHint?: string;
+}
+
 export interface UploadProgressState {
   stage: UploadStage;
-  /** Overall pipeline percentage (0 - 100) */
+  /** Upload phase overall percentage (0 - 100) */
   percent: number;
   /** Upload-only transfer percentage (0 - 100) */
   uploadPercent: number;
@@ -39,6 +55,19 @@ export const INITIAL_UPLOAD_PROGRESS: UploadProgressState = {
   etaSeconds: null,
 };
 
+export const INITIAL_AI_PROGRESS: AiAnalysisProgressState = {
+  phase: 'connecting',
+  percent: 0,
+  streamedChars: 0,
+  hasTitle: false,
+  hasSummary: false,
+  hasStory: false,
+  hasChapters: false,
+  hasFeatures: false,
+  discoveredFeaturesCount: 0,
+  discoveredFeatureTitles: [],
+};
+
 export function calculateTransferSpeedBps(bytesTransferred: number, elapsedMs: number): number {
   if (!Number.isFinite(bytesTransferred) || bytesTransferred <= 0) return 0;
   const safeSeconds = Math.max(elapsedMs, 10) / 1000;
@@ -63,22 +92,15 @@ export function computeUploadingProgress(uploadedBytes: number, totalUploadBytes
   remainingBytes: number;
 } {
   if (totalUploadBytes <= 0) {
-    return { overallPercent: 65, uploadPercent: 100, remainingBytes: 0 };
+    return { overallPercent: 100, uploadPercent: 100, remainingBytes: 0 };
   }
   const clampedLoaded = Math.min(totalUploadBytes, Math.max(0, uploadedBytes));
   const ratio = clampedLoaded / totalUploadBytes;
   return {
-    overallPercent: Math.round(30 + ratio * 35), // 30% -> 65%
+    overallPercent: Math.round(30 + ratio * 70), // 30% -> 100%
     uploadPercent: Math.round(ratio * 100),
     remainingBytes: Math.max(0, totalUploadBytes - clampedLoaded),
   };
-}
-
-export function computeAnalyzingProgress(elapsedAnalyzingMs: number): number {
-  const seconds = Math.max(0, elapsedAnalyzingMs) / 1000;
-  // Asymptotically moves 65% -> 88% while Gemini processes the request
-  const increment = 23 * (1 - Math.exp(-seconds / 10));
-  return Math.min(88, Math.round(65 + increment));
 }
 
 export function formatBytes(bytes: number): string {
@@ -117,14 +139,36 @@ export function getUploadStageLabel(stage: UploadStage): string {
     case 'uploading':
       return 'در حال آپلود اطلاعات سورس‌کد و گراف به سرور...';
     case 'analyzing':
-      return 'آپلود کامل شد — در حال تحلیل معماری با هوش مصنوعی...';
-    case 'downloading':
-      return 'در حال دریافت پاسخ تحلیل از سرور...';
+      return 'آپلود تکمیل شد';
     case 'done':
-      return 'آپلود و تحلیل با موفقیت کامل شد';
+      return 'فرایند کامل شد';
     case 'error':
       return 'خطا در فرایند آپلود یا تحلیل';
     default:
       return 'آماده انتخاب پوشه';
   }
+}
+
+export function getAiAnalysisStageLabel(ai: AiAnalysisProgressState): string {
+  if (ai.phase === 'done') {
+    return 'تحلیل معماری با هوش مصنوعی تکمیل شد';
+  }
+  if (ai.phase === 'connecting') {
+    return 'در حال اتصال به جمینای و ارسال ساختار گراف...';
+  }
+  if (ai.phase === 'thinking') {
+    return 'هوش مصنوعی در حال استدلال روی معماری و وابستگی‌های پروژه است...';
+  }
+  if (ai.hasFeatures) {
+    return ai.discoveredFeaturesCount > 0
+      ? `در حال استخراج قابلیت‌های کلیدی (${ai.discoveredFeaturesCount} قابلیت شناسایی شد)...`
+      : 'در حال استخراج فهرست قابلیت‌های پروژه...';
+  }
+  if (ai.hasStory || ai.hasChapters) {
+    return 'در حال نگارش داستان صوتی فارسی و فصل‌های معماری...';
+  }
+  if (ai.hasTitle || ai.hasSummary) {
+    return 'در حال تدوین خلاصه معماری پروژه...';
+  }
+  return 'در حال دریافت خروجی استریم‌شده از هوش مصنوعی...';
 }

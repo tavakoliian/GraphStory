@@ -1,5 +1,127 @@
 import { hasIgnoredDirSegment, shouldIgnorePath } from "./src/utils/pathFilter.ts";
 
+export type AiStreamPhase = "connecting" | "thinking" | "generating";
+
+export interface AiStreamProgressSnapshot {
+  phase: AiStreamPhase;
+  percent: number;
+  streamedChars: number;
+  projectTitle?: string;
+  hasTitle: boolean;
+  hasSummary: boolean;
+  hasStory: boolean;
+  hasChapters: boolean;
+  hasFeatures: boolean;
+  discoveredFeaturesCount: number;
+  discoveredFeatureTitles: string[];
+  thoughtHint?: string;
+}
+
+function unescapeJsonString(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+}
+
+export function sliceJsonArrayContentAfterKey(partialJson: string, key: string): string {
+  const keyRegex = new RegExp(`"${key}"\\s*:\\s*\\[`);
+  const match = keyRegex.exec(partialJson);
+  if (!match) return "";
+
+  const start = match.index + match[0].length;
+  let depth = 1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < partialJson.length; i++) {
+    const ch = partialJson[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "[") {
+      depth++;
+    } else if (ch === "]") {
+      depth--;
+      if (depth === 0) {
+        return partialJson.slice(start, i);
+      }
+    }
+  }
+  return partialJson.slice(start);
+}
+
+export function extractStreamedAnalysisProgress(
+  partialJson: string,
+  phase: AiStreamPhase,
+  thinkingEventsCount = 0,
+  thoughtHint?: string
+): AiStreamProgressSnapshot {
+  const hasTitle = /"projectTitle"\s*:/.test(partialJson);
+  const hasSummary = /"(?:appSummary|architectureHighlight)"\s*:/.test(partialJson);
+  const hasStory = /"overviewStoryScript"\s*:/.test(partialJson);
+  const hasChapters = /"overviewChapters"\s*:/.test(partialJson);
+  const hasFeatures = /"features"\s*:/.test(partialJson);
+
+  let projectTitle: string | undefined;
+  const titleMatch = partialJson.match(/"projectTitle"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (titleMatch?.[1]) {
+    projectTitle = unescapeJsonString(titleMatch[1]).trim() || undefined;
+  }
+
+  const featuresSlice = sliceJsonArrayContentAfterKey(partialJson, "features");
+  const discoveredFeatureTitles: string[] = [];
+  if (featuresSlice) {
+    const featureTitleRegex = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = featureTitleRegex.exec(featuresSlice)) !== null) {
+      const cleaned = unescapeJsonString(m[1]).trim();
+      if (cleaned) discoveredFeatureTitles.push(cleaned);
+    }
+  }
+
+  let percent = 6;
+  if (phase === "thinking") {
+    percent = Math.min(28, 10 + thinkingEventsCount * 3);
+  } else if (phase === "generating") {
+    let score = 30;
+    if (hasTitle) score += 6;
+    if (hasSummary) score += 8;
+    if (hasStory) score += 16;
+    if (hasChapters) score += 10;
+    if (hasFeatures) score += 6;
+    score += Math.min(20, discoveredFeatureTitles.length * 3);
+    // Smooth bonus for streamed characters if JSON keys appear in unusual order
+    const charBonus = Math.min(8, Math.floor(partialJson.length / 600));
+    percent = Math.min(97, Math.max(30, score + charBonus));
+  }
+
+  return {
+    phase,
+    percent,
+    streamedChars: partialJson.length,
+    projectTitle,
+    hasTitle,
+    hasSummary,
+    hasStory,
+    hasChapters,
+    hasFeatures,
+    discoveredFeaturesCount: discoveredFeatureTitles.length,
+    discoveredFeatureTitles,
+    thoughtHint,
+  };
+}
+
 export function sanitizeApiKey(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   let cleaned = raw.trim();

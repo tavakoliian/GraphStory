@@ -9,6 +9,7 @@ import type {
   ProjectFeature,
 } from '../types/graphify';
 import { hasIgnoredDirSegment, shouldIgnorePath } from './pathFilter';
+import { getReasoningPlan, type ReasoningLevel } from './reasoningPlans';
 
 /**
  * Extracts a JSON array literal assigned to a JS variable in Graphify's graph.html
@@ -177,8 +178,10 @@ export function parseGraphifyFiles(graphHtml: string, reportMd: string): ParsedG
  */
 export function buildProjectDigestForAI(
   graph: ParsedGraph,
-  indexedFilePaths: string[]
+  indexedFilePaths: string[],
+  reasoningLevel: ReasoningLevel = 'medium'
 ) {
+  const plan = getReasoningPlan(reasoningLevel);
   const cleanIndexedPaths = indexedFilePaths.filter((p) => !shouldIgnorePath(p));
 
   const codeNodes = graph.nodes.filter(
@@ -211,7 +214,7 @@ export function buildProjectDigestForAI(
       };
     })
     .sort((a, b) => b.score - a.score)
-    .slice(0, 65);
+    .slice(0, plan.maxRankedFiles);
 
   const topNodeIds = new Set(
     rankedFiles.flatMap((f) => f.symbols.map((s) => s.id))
@@ -223,7 +226,7 @@ export function buildProjectDigestForAI(
         (topNodeIds.has(e.from) || topNodeIds.has(e.to)) &&
         e.label !== 'contains'
     )
-    .slice(0, 140)
+    .slice(0, plan.maxKeyEdges)
     .map((e) => ({
       from: e.from,
       to: e.to,
@@ -251,7 +254,7 @@ export function buildProjectDigestForAI(
       .slice(0, 8),
     rankedFiles,
     keyEdges,
-    sampleIndexedPaths: cleanIndexedPaths.slice(0, 90),
+    sampleIndexedPaths: cleanIndexedPaths.slice(0, plan.maxIndexedSamples),
   };
 }
 

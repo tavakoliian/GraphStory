@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   extractFriendlyGeminiError,
+  extractStreamedAnalysisProgress,
   sanitizeApiKey,
   sanitizeDigestForAI,
   sanitizeFeaturePayload,
@@ -133,4 +134,34 @@ test('sanitizeFeaturePayload strips node_modules nodes, edges, feature refs, and
   assert.deepEqual(Object.keys(cleaned.sourceFiles), ['src/auth.ts']);
   assert.deepEqual((cleaned.feature as { involvedFiles: string[] }).involvedFiles, ['src/auth.ts']);
   assert.deepEqual((cleaned.feature as { involvedNodeIds: string[] }).involvedNodeIds, ['n1']);
+});
+
+test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChapters titles', () => {
+  const thinkingSnap = extractStreamedAnalysisProgress('', 'thinking', 2, 'بررسی گراف');
+  assert.equal(thinkingSnap.phase, 'thinking');
+  assert.equal(thinkingSnap.percent, 16);
+  assert.equal(thinkingSnap.thoughtHint, 'بررسی گراف');
+
+  const partial = `{
+    "projectTitle": "سامانه \\"هوشمند\\" آموزش",
+    "appSummary": "توضیح کلی",
+    "overviewStoryScript": "در این برنامه...",
+    "overviewChapters": [
+      { "title": "فصل اول غیرقابلیت", "summary": "خلاصه فصل" }
+    ],
+    "features": [
+      { "id": "auth", "title": "ورود و احراز هویت", "summary": "..." },
+      { "id": "quiz", "title": "آزمون آنلاین"`;
+
+  const snap = extractStreamedAnalysisProgress(partial, 'generating', 2);
+  assert.equal(snap.phase, 'generating');
+  assert.equal(snap.projectTitle, 'سامانه "هوشمند" آموزش');
+  assert.equal(snap.hasTitle, true);
+  assert.equal(snap.hasSummary, true);
+  assert.equal(snap.hasStory, true);
+  assert.equal(snap.hasChapters, true);
+  assert.equal(snap.hasFeatures, true);
+  assert.equal(snap.discoveredFeaturesCount, 2);
+  assert.deepEqual(snap.discoveredFeatureTitles, ['ورود و احراز هویت', 'آزمون آنلاین']);
+  assert.ok(snap.percent >= 70 && snap.percent <= 97);
 });

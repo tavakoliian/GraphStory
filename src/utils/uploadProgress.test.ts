@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  INITIAL_AI_PROGRESS,
   calculateTransferSpeedBps,
-  computeAnalyzingProgress,
   computeEtaSeconds,
   computeReadingProgress,
   computeUploadingProgress,
   formatBytes,
   formatEta,
   formatTransferSpeed,
+  getAiAnalysisStageLabel,
 } from './uploadProgress';
 
 test('calculateTransferSpeedBps calculates bytes per second safely', () => {
@@ -17,23 +18,36 @@ test('calculateTransferSpeedBps calculates bytes per second safely', () => {
   assert.equal(calculateTransferSpeedBps(5000, 0), 500000);
 });
 
-test('computeUploadingProgress calculates overall percent, upload percent, and remaining bytes', () => {
+test('computeUploadingProgress calculates 30-100% upload progress and remaining bytes', () => {
   const half = computeUploadingProgress(500, 1000);
   assert.equal(half.uploadPercent, 50);
   assert.equal(half.remainingBytes, 500);
-  assert.equal(half.overallPercent, 48);
+  assert.equal(half.overallPercent, 65);
 
   const done = computeUploadingProgress(1000, 1000);
   assert.equal(done.uploadPercent, 100);
   assert.equal(done.remainingBytes, 0);
-  assert.equal(done.overallPercent, 65);
+  assert.equal(done.overallPercent, 100);
 });
 
-test('computeReadingProgress and computeAnalyzingProgress stay within phase bounds', () => {
+test('computeReadingProgress and getAiAnalysisStageLabel reflect stage milestones', () => {
   assert.equal(computeReadingProgress(0, 100), 4);
   assert.equal(computeReadingProgress(100, 100), 30);
-  assert.equal(computeAnalyzingProgress(0), 65);
-  assert.ok(computeAnalyzingProgress(30000) <= 88);
+
+  assert.match(getAiAnalysisStageLabel(INITIAL_AI_PROGRESS), /اتصال/);
+  assert.match(
+    getAiAnalysisStageLabel({ ...INITIAL_AI_PROGRESS, phase: 'thinking' }),
+    /استدلال/
+  );
+  assert.match(
+    getAiAnalysisStageLabel({
+      ...INITIAL_AI_PROGRESS,
+      phase: 'generating',
+      hasFeatures: true,
+      discoveredFeaturesCount: 4,
+    }),
+    /4 قابلیت/
+  );
 });
 
 test('formatBytes, formatTransferSpeed, and formatEta format human-readable strings', () => {
