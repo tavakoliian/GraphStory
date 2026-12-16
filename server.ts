@@ -1,17 +1,29 @@
-import "dotenv/config";
+import dotenv from "dotenv";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
+import { extractFriendlyGeminiError, sanitizeApiKey } from "./serverHelpers.ts";
+
+if (fs.existsSync(path.resolve(process.cwd(), ".env"))) {
+  dotenv.config({ path: ".env", override: true, quiet: true });
+}
+if (fs.existsSync(path.resolve(process.cwd(), ".env.local"))) {
+  dotenv.config({ path: ".env.local", override: true, quiet: true });
+}
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 
 app.use(express.json({ limit: "15mb" }));
 
+function getGeminiApiKey(): string | undefined {
+  return sanitizeApiKey(process.env.GEMINI_API_KEY);
+}
+
 // Module-scope Gemini clients per @google/genai SDK guidelines
 const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+  apiKey: getGeminiApiKey(),
   httpOptions: {
     headers: {
       "User-Agent": "aistudio-build",
@@ -21,7 +33,7 @@ const ai = new GoogleGenAI({
 
 // Dedicated v1beta client for Gemini 3.8 TTS audio generation
 const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+  apiKey: getGeminiApiKey(),
   apiVersion: "v1beta",
   httpOptions: {
     headers: {
@@ -31,34 +43,6 @@ const audioAi = new GoogleGenAI({
 });
 
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Zephyr", "Fenrir"]);
-
-function extractFriendlyGeminiError(err: unknown): { status: number; message: string } {
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const lower = rawMessage.toLowerCase();
-
-  if (!process.env.GEMINI_API_KEY) {
-    return {
-      status: 500,
-      message: "کلید GEMINI_API_KEY در تنظیمات سرور (Settings > Secrets) تنظیم نشده است.",
-    };
-  }
-  if (lower.includes("api_key_invalid") || lower.includes("permission_denied") || lower.includes("403")) {
-    return {
-      status: 403,
-      message: "دسترسی کلید جمینای تایید نشد. لطفاً کلید API را در بخش Settings > Secrets بررسی کنید.",
-    };
-  }
-  if (lower.includes("resource_exhausted") || lower.includes("429")) {
-    return {
-      status: 429,
-      message: "سهمیه درخواست جمینای موقتاً تکمیل شده است. لطفاً چند لحظه بعد دوباره تلاش کنید.",
-    };
-  }
-  return {
-    status: 500,
-    message: `خطا در ارتباط با سرویس جمینای: ${rawMessage}`,
-  };
-}
 
 function cleanTextForSpeech(text: string): string {
   return text
@@ -110,7 +94,7 @@ function splitSpeechChunks(text: string, maxChars = 1100): string[] {
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+    hasApiKey: Boolean(getGeminiApiKey()),
   });
 });
 
@@ -231,7 +215,7 @@ app.post("/api/analyze-project", async (req, res) => {
     const parsed = JSON.parse(rawText);
     res.json(parsed);
   } catch (err) {
-    const friendly = extractFriendlyGeminiError(err);
+    const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
     res.status(friendly.status).json({ error: friendly.message });
   }
 });
@@ -381,7 +365,7 @@ app.post("/api/analyze-feature", async (req, res) => {
       subgraphEdges: subgraphEdges ?? [],
     });
   } catch (err) {
-    const friendly = extractFriendlyGeminiError(err);
+    const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
     res.status(friendly.status).json({ error: friendly.message });
   }
 });
@@ -443,7 +427,7 @@ app.post("/api/narrate", async (req, res) => {
       mimeType: "audio/wav",
     });
   } catch (err) {
-    const friendly = extractFriendlyGeminiError(err);
+    const friendly = extractFriendlyGeminiError(err, getGeminiApiKey());
     res.status(friendly.status).json({ error: friendly.message });
   }
 });
