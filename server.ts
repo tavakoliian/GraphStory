@@ -6,6 +6,8 @@ import { GoogleGenAI } from "@google/genai";
 import {
   extractFriendlyGeminiError,
   extractStreamedAnalysisProgress,
+  normalizeProjectAnalysisResult,
+  repairAndParseJsonObject,
   sanitizeApiKey,
   sanitizeDigestForAI,
   sanitizeFeaturePayload,
@@ -405,10 +407,14 @@ app.post("/api/analyze-project", async (req, res) => {
       return;
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(finalText);
-    } catch {
+    const repaired = repairAndParseJsonObject(finalText);
+    const fallbackName =
+      typeof (sanitizedDigest as { projectName?: unknown }).projectName === "string"
+        ? ((sanitizedDigest as { projectName?: string }).projectName ?? "")
+        : "";
+    const parsed = repaired ? normalizeProjectAnalysisResult(repaired, fallbackName) : null;
+
+    if (!parsed) {
       const providerLabel =
         execProvider === "openai" ? "OpenAI" : execProvider === "anthropic" ? "Anthropic" : "Gemini";
       writeEvent({
@@ -609,7 +615,15 @@ app.post("/api/analyze-feature", async (req, res) => {
       return;
     }
 
-    const parsed = JSON.parse(rawText);
+    const parsed = repairAndParseJsonObject(rawText);
+    if (!parsed) {
+      const providerLabel =
+        execProvider === "openai" ? "OpenAI" : execProvider === "anthropic" ? "Anthropic" : "Gemini";
+      res.status(502).json({
+        error: `خروجی مدل ${providerLabel} برای تحلیل این قابلیت ساختار JSON معتبری نداشت. لطفاً دوباره تلاش کنید یا مدل دیگری انتخاب کنید.`,
+      });
+      return;
+    }
     res.json({
       ...parsed,
       subgraphNodes: cleanSubgraphNodes,

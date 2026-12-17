@@ -5,6 +5,7 @@ import {
   parseAnthropicSseDataLine,
   parseOpenAiSseDataLine,
   parseProviderModelsResponse,
+  repairAndParseJsonObject,
   sanitizeApiKey,
   validateAndNormalizeProviderBaseUrl,
   type NormalizedProviderModel,
@@ -79,9 +80,42 @@ function createGeminiClient(apiKey: string | undefined, apiVersion?: string): Go
 function buildJsonSchemaSystemPrompt(baseInstruction: string, schema: Record<string, unknown>): string {
   return [
     baseInstruction,
-    "خروجی شما باید فقط و فقط یک شیء JSON معتبر مطابق JSON Schema زیر باشد؛ هیچ متن اضافه یا توضیح بیرون از JSON ننویسید:",
+    "خروجی شما باید فقط و فقط یک شیء JSON معتبر و کامل پرشده با داده‌های واقعی پروژه مطابق ساختار زیر باشد. هرگز خود تعریف schema (مثل کلیدهای type/properties/required) را برنگردانید و هیچ متن اضافه بیرون از JSON ننویسید:",
     JSON.stringify(schema),
   ].join("\n\n");
+}
+
+function prepareOpenAiStrictSchema(schema: Record<string, unknown>): {
+  schema: Record<string, unknown>;
+  strict: boolean;
+} {
+  let allObjectsFullyRequired = true;
+
+  const walk = (node: unknown): unknown => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      return node;
+    }
+    const rec = { ...(node as Record<string, unknown>) };
+    if (rec.type === "object" && rec.properties && typeof rec.properties === "object") {
+      const propKeys = Object.keys(rec.properties as Record<string, unknown>);
+      const reqList = Array.isArray(rec.required) ? (rec.required as string[]) : [];
+      if (!propKeys.every((k) => reqList.includes(k))) {
+        allObjectsFullyRequired = false;
+      }
+      rec.additionalProperties = false;
+      const nextProps: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
+        nextProps[k] = walk(v);
+      }
+      rec.properties = nextProps;
+    } else if (rec.type === "array" && rec.items) {
+      rec.items = walk(rec.items);
+    }
+    return rec;
+  };
+
+  const cloned = walk(schema) as Record<string, unknown>;
+  return { schema: cloned, strict: allObjectsFullyRequired };
 }
 
 function formatHttpProviderError(
@@ -347,42 +381,103 @@ async function sendOpenAiChatRequest(params: {
   fullSystem: string;
   prompt: string;
   stream: boolean;
+  schema?: Record<string, unknown>;
+  level?: ReasoningLevel;
 }): Promise<Response> {
-  const makeRequest = (useJsonFormat: boolean) =>
-    fetch(`${params.baseUrl}/chat/completions`, {
+  const isReasoningModel = /^(?:o1|o3|o4|gpt-5)/i.test(params.model);
+  const strictCandidate = params.schema ? prepareOpenAiStrictSchema(params.schema) : null;
+
+  type FormatMode = "json_schema" | "json_object" | "none";
+  type TokenMode = "max_completion_tokens" | "max_tokens" | "none";
+
+  let formatMode: FormatMode = strictCandidate ? "json_schema" : "json_object";
+  let tokenMode: TokenMode = isReasoningModel ? "max_completion_tokens" : "max_tokens";
+  let includeReasoningEffort = isReasoningModel && !/^o1-(?:mini|preview)/i.test(params.model);
+
+  const doRequest = () => {
+    const body: Record<string, unknown> = {
+      model: params.model,
+      messages: [
+        { role: "system", content: params.fullSystem },
+        { role: "user", content: params.prompt },
+      ],
+    };
+    if (params.stream) {
+      body.stream = true;
+    }
+    if (tokenMode === "max_completion_tokens") {
+      body.max_completion_tokens = 16384;
+    } else if (tokenMode === "max_tokens") {
+      body.max_tokens = 16384;
+    }
+    if (includeReasoningEffort && params.level) {
+      body.reasoning_effort = params.level;
+    }
+    if (formatMode === "json_schema" && strictCandidate) {
+      body.response_format = {
+        type: "json_schema",
+        json_schema: {
+          name: "graph_analysis",
+          strict: strictCandidate.strict,
+          schema: strictCandidate.schema,
+        },
+      };
+    } else if (formatMode === "json_object") {
+      body.response_format = { type: "json_object" };
+    }
+
+    return fetch(`${params.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${params.apiKey}`,
         "Content-Type": "application/json",
         Accept: params.stream ? "text/event-stream, application/json" : "application/json",
       },
-      body: JSON.stringify({
-        model: params.model,
-        ...(params.stream ? { stream: true } : {}),
-        ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
-        messages: [
-          { role: "system", content: params.fullSystem },
-          { role: "user", content: params.prompt },
-        ],
-      }),
+      body: JSON.stringify(body),
     });
+  };
 
-  let res = await makeRequest(true);
-  if (!res.ok && res.status === 400) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await doRequest();
+    if (res.ok) return res;
+
     const errText = await res.text().catch(() => "");
-    if (/response_format|json_object|unsupported|not supported/i.test(errText)) {
-      res = await makeRequest(false);
-    } else {
+    if (res.status !== 400) {
+      throw new Error(formatHttpProviderError("openai", res.status, errText).message);
+    }
+
+    let changed = false;
+    if (/reasoning_effort/i.test(errText) && includeReasoningEffort) {
+      includeReasoningEffort = false;
+      changed = true;
+    }
+    if (/max_tokens/i.test(errText) && tokenMode === "max_tokens") {
+      tokenMode = /max_completion_tokens/i.test(errText) ? "max_completion_tokens" : "none";
+      changed = true;
+    } else if (/max_completion_tokens/i.test(errText) && tokenMode === "max_completion_tokens") {
+      tokenMode = "none";
+      changed = true;
+    }
+    if (
+      /response_format|json_schema|json_object|additionalProperties|strict|unsupported|not supported/i.test(
+        errText
+      )
+    ) {
+      if (formatMode === "json_schema") {
+        formatMode = "json_object";
+        changed = true;
+      } else if (formatMode === "json_object") {
+        formatMode = "none";
+        changed = true;
+      }
+    }
+
+    if (!changed) {
       throw new Error(formatHttpProviderError("openai", res.status, errText).message);
     }
   }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(formatHttpProviderError("openai", res.status, errText).message);
-  }
-
-  return res;
+  throw new Error(formatHttpProviderError("openai", 400, "پارامترهای درخواست با این مدل سازگار نبود.").message);
 }
 
 async function sendAnthropicMessageRequest(params: {
@@ -590,12 +685,18 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       fullSystem,
       prompt,
       stream: true,
+      schema,
+      level,
     });
 
     const contentType = res.headers.get("content-type") || "";
     let accumulated = "";
+    let finishReason: string | undefined;
+    let refusalMessage: string | undefined;
+    let usedNonStreamingFallback = false;
 
     if (contentType.includes("application/json") || !res.body) {
+      usedNonStreamingFallback = true;
       const rawJson = await res.text();
       const parsedPayload = parseProviderJsonResponse(rawJson, "OpenAI");
       const directText = extractOpenAiMessageText(parsedPayload);
@@ -610,6 +711,12 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         if (delta.errorMessage) {
           throw new Error(delta.errorMessage);
         }
+        if (delta.refusalMessage) {
+          refusalMessage = (refusalMessage ? `${refusalMessage} ` : "") + delta.refusalMessage;
+        }
+        if (delta.finishReason) {
+          finishReason = delta.finishReason;
+        }
         if (delta.thinkingDelta) {
           onThoughtHint(delta.thinkingDelta);
         }
@@ -621,30 +728,62 @@ export async function streamProjectAnalysisAcrossProviders(params: {
           return false;
         }
       });
+    }
 
-      // Automatic non-streaming fallback if stream returned empty (e.g. proxy dropped SSE)
-      if (!accumulated.trim() && !isAborted()) {
-        const fallbackRes = await sendOpenAiChatRequest({
-          baseUrl: execConfig.baseUrl,
-          apiKey: execConfig.apiKey,
-          model: execConfig.model,
-          fullSystem,
-          prompt,
-          stream: false,
-        });
-        const rawJson = await fallbackRes.text();
-        const directText = extractOpenAiMessageText(parseProviderJsonResponse(rawJson, "OpenAI"));
-        if (directText) {
-          accumulated = directText;
-          onTextChunk(directText);
-        }
+    if (refusalMessage && !accumulated.trim()) {
+      throw new Error(`مدل OpenAI از پاسخ‌گویی خودداری کرد: ${refusalMessage}`);
+    }
+
+    let repairedObj = repairAndParseJsonObject(accumulated);
+
+    // Automatic non-streaming recovery if stream returned empty OR invalid/incomplete JSON
+    if (!repairedObj && !usedNonStreamingFallback && !isAborted()) {
+      const recoveryPrompt =
+        finishReason === "length" || accumulated.length > 0
+          ? `${prompt}\n\nهشدار مهم: پاسخ قبلی ناقص قطع شد. لطفاً تمام خروجی را در یک شیء JSON معتبر، کامل و کمی فشرده‌تر بنویس تا انتهای JSON بسته شود.`
+          : prompt;
+
+      const fallbackRes = await sendOpenAiChatRequest({
+        baseUrl: execConfig.baseUrl,
+        apiKey: execConfig.apiKey,
+        model: execConfig.model,
+        fullSystem,
+        prompt: recoveryPrompt,
+        stream: false,
+        schema,
+        level,
+      });
+      const rawJson = await fallbackRes.text();
+      const parsedFallback = parseProviderJsonResponse(rawJson, "OpenAI") as {
+        choices?: Array<{ finish_reason?: string; message?: { refusal?: string } }>;
+      };
+      if (parsedFallback?.choices?.[0]?.finish_reason) {
+        finishReason = parsedFallback.choices[0].finish_reason;
+      }
+      if (parsedFallback?.choices?.[0]?.message?.refusal) {
+        throw new Error(`مدل OpenAI از پاسخ‌گویی خودداری کرد: ${parsedFallback.choices[0].message.refusal}`);
+      }
+      const directText = extractOpenAiMessageText(parsedFallback);
+      if (directText) {
+        accumulated = directText;
+        onTextChunk(directText);
+        repairedObj = repairAndParseJsonObject(accumulated);
       }
     }
 
-    return extractJsonObjectText(accumulated);
+    if (repairedObj) {
+      return JSON.stringify(repairedObj);
+    }
+
+    if (!accumulated.trim()) {
+      return "";
+    }
+
+    const detail = finishReason === "length" ? "محدودیت سقف توکن مدل (finish_reason=length)" : `طول پاسخ: ${accumulated.length} کاراکتر`;
+    throw new Error(`خروجی مدل OpenAI ساختار JSON معتبری نداشت (${detail}).`);
   }
 
-  // Anthropic Messages API (streaming SSE + automatic non-streaming fallback)
+  // Anthropic Messages API (streaming SSE + automatic JSON-repair / non-streaming recovery)
   onStartThinking();
   const res = await sendAnthropicMessageRequest({
     baseUrl: execConfig.baseUrl,
@@ -657,8 +796,11 @@ export async function streamProjectAnalysisAcrossProviders(params: {
 
   const contentType = res.headers.get("content-type") || "";
   let accumulated = "";
+  let stopReason: string | undefined;
+  let usedNonStreamingFallback = false;
 
   if (contentType.includes("application/json") || !res.body) {
+    usedNonStreamingFallback = true;
     const rawJson = await res.text();
     const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
     if (directText) {
@@ -672,6 +814,9 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       if (delta.errorMessage) {
         throw new Error(delta.errorMessage);
       }
+      if (delta.finishReason) {
+        stopReason = delta.finishReason;
+      }
       if (delta.thinkingDelta) {
         onThoughtHint(delta.thinkingDelta);
       }
@@ -683,27 +828,43 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         return false;
       }
     });
+  }
 
-    // Automatic non-streaming fallback if stream returned empty (e.g. proxy dropped SSE)
-    if (!accumulated.trim() && !isAborted()) {
-      const fallbackRes = await sendAnthropicMessageRequest({
-        baseUrl: execConfig.baseUrl,
-        apiKey: execConfig.apiKey,
-        model: execConfig.model,
-        fullSystem,
-        prompt,
-        stream: false,
-      });
-      const rawJson = await fallbackRes.text();
-      const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
-      if (directText) {
-        accumulated = directText;
-        onTextChunk(directText);
-      }
+  let repairedObj = repairAndParseJsonObject(accumulated);
+
+  if (!repairedObj && !usedNonStreamingFallback && !isAborted()) {
+    const recoveryPrompt =
+      stopReason === "max_tokens" || accumulated.length > 0
+        ? `${prompt}\n\nهشدار مهم: پاسخ قبلی ناقص قطع شد. لطفاً فقط یک شیء JSON معتبر، کامل و فشرده برگردان تا انتهای JSON بسته شود.`
+        : prompt;
+
+    const fallbackRes = await sendAnthropicMessageRequest({
+      baseUrl: execConfig.baseUrl,
+      apiKey: execConfig.apiKey,
+      model: execConfig.model,
+      fullSystem,
+      prompt: recoveryPrompt,
+      stream: false,
+    });
+    const rawJson = await fallbackRes.text();
+    const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
+    if (directText) {
+      accumulated = directText;
+      onTextChunk(directText);
+      repairedObj = repairAndParseJsonObject(accumulated);
     }
   }
 
-  return extractJsonObjectText(accumulated);
+  if (repairedObj) {
+    return JSON.stringify(repairedObj);
+  }
+
+  if (!accumulated.trim()) {
+    return "";
+  }
+
+  const detail = stopReason === "max_tokens" ? "محدودیت سقف توکن مدل (max_tokens)" : `طول پاسخ: ${accumulated.length} کاراکتر`;
+  throw new Error(`خروجی مدل Anthropic ساختار JSON معتبری نداشت (${detail}).`);
 }
 
 export async function generateFeatureWalkthroughAcrossProviders(params: {
@@ -765,9 +926,13 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
       fullSystem,
       prompt,
       stream: false,
+      schema,
+      level,
     });
     const rawText = await res.text();
-    return extractJsonObjectText(extractOpenAiMessageText(parseProviderJsonResponse(rawText, "OpenAI")));
+    const text = extractOpenAiMessageText(parseProviderJsonResponse(rawText, "OpenAI"));
+    const repaired = repairAndParseJsonObject(text);
+    return repaired ? JSON.stringify(repaired) : extractJsonObjectText(text);
   }
 
   // Anthropic Messages API
@@ -780,6 +945,8 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
     stream: false,
   });
   const rawText = await res.text();
-  return extractJsonObjectText(extractAnthropicMessageText(parseProviderJsonResponse(rawText, "Anthropic")));
+  const text = extractAnthropicMessageText(parseProviderJsonResponse(rawText, "Anthropic"));
+  const repaired = repairAndParseJsonObject(text);
+  return repaired ? JSON.stringify(repaired) : extractJsonObjectText(text);
 }
 

@@ -529,17 +529,24 @@ export function stripMarkdownJsonFences(raw: string): string {
   return trimmed;
 }
 
+function stripThinkingTags(raw: string): string {
+  let cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const orphanClose = cleaned.toLowerCase().indexOf("</think>");
+  if (orphanClose !== -1) {
+    cleaned = cleaned.slice(orphanClose + "</think>".length).trim();
+  }
+  return cleaned;
+}
+
 /**
  * Extracts the first complete JSON object `{ ... }` from model output,
- * handling markdown code fences and any prose before/after the JSON payload.
+ * handling `<think>` blocks, markdown code fences, and prose before/after JSON.
  */
 export function extractJsonObjectText(raw: string): string {
-  const stripped = stripMarkdownJsonFences(raw);
-  if (stripped.startsWith("{") && stripped.endsWith("}")) {
-    return stripped;
-  }
+  const noThink = stripThinkingTags(raw);
+  const stripped = stripMarkdownJsonFences(noThink);
 
-  // Check if there is an inner fenced JSON block anywhere in the response
+  // Check if there is a fenced JSON block anywhere in the response
   const innerFence = stripped.match(/```(?:json)?\s*\n?(\{[\s\S]*\})\s*\n?```/i);
   const candidate = innerFence?.[1]?.trim() || stripped;
 
@@ -580,10 +587,317 @@ export function extractJsonObjectText(raw: string): string {
   return candidate.slice(firstBrace).trim();
 }
 
+/**
+ * Fixes common LLM JSON syntax issues: unescaped control characters inside strings
+ * (literal newlines/tabs) and trailing commas before `}` or `]`.
+ */
+export function sanitizeMalformedJson(raw: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === ",") {
+      // Look ahead past whitespace to see if next significant char closes an array or object
+      let j = i + 1;
+      while (j < raw.length && /\s/.test(raw[j])) j++;
+      if (j < raw.length && (raw[j] === "}" || raw[j] === "]")) {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+/**
+ * Attempts to close a truncated JSON object (e.g. cut off mid-stream due to token limits)
+ * by trimming any dangling partial key/property and closing open strings/brackets.
+ */
+export function repairTruncatedJsonObject(raw: string): string | null {
+  const start = raw.indexOf("{");
+  if (start === -1) return null;
+  const src = raw.slice(start);
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let lastValidElementBoundary = -1;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      stack.push(ch);
+    } else if (ch === "}" || ch === "]") {
+      const expected = ch === "}" ? "{" : "[";
+      if (stack[stack.length - 1] === expected) {
+        stack.pop();
+        if (stack.length >= 1) {
+          lastValidElementBoundary = i + 1;
+        }
+        if (stack.length === 0) {
+          return src.slice(0, i + 1);
+        }
+      }
+    }
+  }
+
+  // Try Strategy A: close open string (if inside value) and close remaining brackets
+  let attemptA = src.replace(/\\+$/, "");
+  if (inString) {
+    attemptA += '"';
+  }
+  attemptA = attemptA.replace(/[,:\s]+$/, "");
+  // If ending right after a bare `"key"` (missing `: value`), strip back to last `,` or `{`/`[`
+  const testClose = (candidate: string): string | null => {
+    const tempStack: string[] = [];
+    let sInStr = false;
+    let sEsc = false;
+    for (let i = 0; i < candidate.length; i++) {
+      const c = candidate[i];
+      if (sInStr) {
+        if (sEsc) sEsc = false;
+        else if (c === "\\") sEsc = true;
+        else if (c === '"') sInStr = false;
+        continue;
+      }
+      if (c === '"') sInStr = true;
+      else if (c === "{" || c === "[") tempStack.push(c);
+      else if (c === "}" || c === "]") {
+        const exp = c === "}" ? "{" : "[";
+        if (tempStack[tempStack.length - 1] === exp) tempStack.pop();
+      }
+    }
+    if (sInStr) candidate += '"';
+    candidate = sanitizeMalformedJson(candidate).replace(/,\s*$/, "");
+    let suffix = "";
+    for (let k = tempStack.length - 1; k >= 0; k--) {
+      suffix += tempStack[k] === "{" ? "}" : "]";
+    }
+    const closed = candidate + suffix;
+    try {
+      const parsed = JSON.parse(closed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return closed;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const directClosed = testClose(attemptA);
+  if (directClosed) return directClosed;
+
+  // Strategy B: roll back to last completed nested object/array boundary (drops truncated tail element)
+  if (lastValidElementBoundary > 0) {
+    const rolledBack = testClose(src.slice(0, lastValidElementBoundary));
+    if (rolledBack) return rolledBack;
+  }
+
+  // Strategy C: iteratively drop back to earlier commas
+  let cutPos = src.length;
+  for (let tries = 0; tries < 8 && cutPos > 10; tries++) {
+    const commaIdx = src.lastIndexOf(",", cutPos - 1);
+    if (commaIdx <= 0) break;
+    const candidate = testClose(src.slice(0, commaIdx));
+    if (candidate) return candidate;
+    cutPos = commaIdx;
+  }
+
+  return null;
+}
+
+export function isEchoedJsonSchemaObject(obj: Record<string, unknown>): boolean {
+  return (
+    obj.type === "object" &&
+    Boolean(obj.properties && typeof obj.properties === "object") &&
+    !("projectTitle" in obj) &&
+    !("features" in obj) &&
+    !("steps" in obj)
+  );
+}
+
+/**
+ * Unwraps `{ data: ... }` or `{ result: ... }` wrappers if a model wrapped the response,
+ * and ensures valid JSON objects are extracted and repaired if slightly malformed or truncated.
+ */
+export function repairAndParseJsonObject(raw: string): Record<string, unknown> | null {
+  const extracted = extractJsonObjectText(raw).trim();
+  if (!extracted) return null;
+
+  const tryParseObj = (text: string): Record<string, unknown> | null => {
+    try {
+      const val = JSON.parse(text);
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const rec = val as Record<string, unknown>;
+        // Unwrap common accidental single-key envelopes like { "output": { ... } }
+        for (const wrapperKey of ["data", "result", "output", "response", "analysis"]) {
+          const inner = rec[wrapperKey];
+          if (
+            inner &&
+            typeof inner === "object" &&
+            !Array.isArray(inner) &&
+            ("projectTitle" in inner || "features" in inner || "steps" in inner)
+          ) {
+            return inner as Record<string, unknown>;
+          }
+        }
+        return rec;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const direct = tryParseObj(extracted);
+  if (direct && !isEchoedJsonSchemaObject(direct)) return direct;
+
+  const sanitized = sanitizeMalformedJson(extracted);
+  const afterSanitize = tryParseObj(sanitized);
+  if (afterSanitize && !isEchoedJsonSchemaObject(afterSanitize)) return afterSanitize;
+
+  const repaired = repairTruncatedJsonObject(sanitized);
+  if (repaired) {
+    const afterRepair = tryParseObj(repaired);
+    if (afterRepair && !isEchoedJsonSchemaObject(afterRepair)) return afterRepair;
+  }
+
+  return null;
+}
+
+export function normalizeProjectAnalysisResult(
+  rawObj: Record<string, unknown>,
+  fallbackProjectName?: string
+): Record<string, unknown> | null {
+  const projectTitle =
+    typeof rawObj.projectTitle === "string" && rawObj.projectTitle.trim()
+      ? rawObj.projectTitle.trim()
+      : typeof fallbackProjectName === "string" && fallbackProjectName.trim()
+        ? fallbackProjectName.trim()
+        : "";
+  const appSummary = typeof rawObj.appSummary === "string" ? rawObj.appSummary.trim() : "";
+  const architectureHighlight =
+    typeof rawObj.architectureHighlight === "string" ? rawObj.architectureHighlight.trim() : "";
+  const overviewStoryScript =
+    typeof rawObj.overviewStoryScript === "string" ? rawObj.overviewStoryScript.trim() : "";
+
+  const rawChapters = Array.isArray(rawObj.overviewChapters) ? rawObj.overviewChapters : [];
+  const overviewChapters = rawChapters
+    .filter((ch): ch is Record<string, unknown> => Boolean(ch && typeof ch === "object"))
+    .map((ch) => ({
+      title: typeof ch.title === "string" ? ch.title.trim() : "",
+      summary: typeof ch.summary === "string" ? ch.summary.trim() : "",
+    }))
+    .filter((ch) => ch.title.length > 0);
+
+  const rawFeatures = Array.isArray(rawObj.features) ? rawObj.features : [];
+  const features = rawFeatures
+    .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+    .map((f, idx) => {
+      const title = typeof f.title === "string" ? f.title.trim() : "";
+      const summary = typeof f.summary === "string" ? f.summary.trim() : "";
+      if (!title) return null;
+      return {
+        id:
+          typeof f.id === "string" && f.id.trim()
+            ? f.id.trim()
+            : `feature-${idx + 1}`,
+        title,
+        summary: summary || title,
+        category:
+          typeof f.category === "string" && f.category.trim() ? f.category.trim() : "قابلیت کلیدی",
+        entryNodeId: typeof f.entryNodeId === "string" ? f.entryNodeId.trim() : "",
+        entryFile: typeof f.entryFile === "string" ? f.entryFile.trim() : "",
+        involvedNodeIds: Array.isArray(f.involvedNodeIds)
+          ? f.involvedNodeIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          : [],
+        involvedFiles: Array.isArray(f.involvedFiles)
+          ? f.involvedFiles.filter((file): file is string => typeof file === "string" && file.trim().length > 0)
+          : [],
+        outcomeSummary: typeof f.outcomeSummary === "string" ? f.outcomeSummary.trim() : summary,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  if (!overviewStoryScript && !appSummary && features.length === 0) {
+    return null;
+  }
+
+  return {
+    projectTitle: projectTitle || "تحلیل معماری پروژه",
+    appSummary: appSummary || overviewStoryScript.slice(0, 220),
+    architectureHighlight: architectureHighlight || appSummary || projectTitle,
+    overviewStoryScript: overviewStoryScript || appSummary,
+    overviewChapters,
+    features,
+  };
+}
+
 export interface ParsedSseDelta {
   textDelta?: string;
   thinkingDelta?: string;
   errorMessage?: string;
+  refusalMessage?: string;
+  finishReason?: string;
   done?: boolean;
 }
 
@@ -607,15 +921,21 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
   if (trimmed === "[DONE]") return { done: true };
 
   let parsed: {
+    type?: string;
+    delta?: unknown;
     error?: { message?: string } | string;
+    response?: { error?: { message?: string }; output_text?: string };
     choices?: Array<{
+      finish_reason?: string | null;
       delta?: {
         content?: unknown;
+        refusal?: string | null;
         reasoning?: string | null;
         reasoning_content?: string | null;
       };
       message?: {
         content?: unknown;
+        refusal?: string | null;
       };
     }>;
   };
@@ -634,8 +954,30 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
     return { errorMessage: errMsg };
   }
 
+  if (parsed?.type === "response.failed" && parsed.response?.error?.message) {
+    return { errorMessage: parsed.response.error.message };
+  }
+
+  // OpenAI Responses API SSE compatibility
+  if (parsed?.type === "response.output_text.delta" && typeof parsed.delta === "string") {
+    return { textDelta: parsed.delta };
+  }
+  if (parsed?.type === "response.reasoning_summary_text.delta" && typeof parsed.delta === "string") {
+    return { thinkingDelta: parsed.delta.trim().slice(0, 140) || undefined };
+  }
+  if (parsed?.type === "response.completed") {
+    const outText =
+      typeof parsed.response?.output_text === "string" ? parsed.response.output_text : undefined;
+    return { done: true, ...(outText ? { textDelta: outText } : {}) };
+  }
+
   const choice = parsed?.choices?.[0];
   const delta = choice?.delta;
+  const finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : undefined;
+  const refusalRaw = delta?.refusal || choice?.message?.refusal;
+  const refusalMessage =
+    typeof refusalRaw === "string" && refusalRaw.trim() ? refusalRaw.trim() : undefined;
+
   const reasoning = delta?.reasoning_content || delta?.reasoning;
   const thinkingDelta =
     typeof reasoning === "string" && reasoning.trim()
@@ -648,6 +990,8 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
   return {
     ...(thinkingDelta ? { thinkingDelta } : {}),
     ...(textDelta ? { textDelta } : {}),
+    ...(refusalMessage ? { refusalMessage } : {}),
+    ...(finishReason ? { finishReason } : {}),
   };
 }
 
@@ -658,7 +1002,7 @@ export function parseAnthropicSseDataLine(dataStr: string): ParsedSseDelta {
 
   let evt: {
     type?: string;
-    delta?: { type?: string; text?: string; thinking?: string };
+    delta?: { type?: string; text?: string; thinking?: string; stop_reason?: string };
     content_block?: { type?: string; text?: string; thinking?: string };
     error?: { message?: string } | string;
   };
@@ -679,6 +1023,10 @@ export function parseAnthropicSseDataLine(dataStr: string): ParsedSseDelta {
 
   if (evt?.type === "message_stop") {
     return { done: true };
+  }
+
+  if (evt?.type === "message_delta" && evt.delta?.stop_reason) {
+    return { finishReason: evt.delta.stop_reason };
   }
 
   if (evt?.type === "content_block_start" && evt.content_block) {

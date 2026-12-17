@@ -168,9 +168,11 @@ test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChap
 
 import {
   extractJsonObjectText,
+  normalizeProjectAnalysisResult,
   parseAnthropicSseDataLine,
   parseOpenAiSseDataLine,
   parseProviderModelsResponse,
+  repairAndParseJsonObject,
   stripMarkdownJsonFences,
   validateAndNormalizeProviderBaseUrl,
 } from './serverHelpers.ts';
@@ -320,5 +322,62 @@ test('parseAnthropicSseDataLine parses text/thinking deltas, message_stop, and A
     { errorMessage: 'Overloaded' }
   );
 });
+
+test('repairAndParseJsonObject strips think blocks, fixes unescaped newlines/trailing commas, and recovers truncated JSON', () => {
+  const withThinkBlock = `<think>Let's inspect function foo() { return 1; }</think>\n{"projectTitle":"آزمایش","appSummary":"خلاصه\nدوم","features":[{"id":"f1","title":"ورود",}],}`;
+  const parsedThink = repairAndParseJsonObject(withThinkBlock);
+  assert.ok(parsedThink);
+  assert.equal(parsedThink.projectTitle, 'آزمایش');
+  assert.equal(parsedThink.appSummary, 'خلاصه\nدوم');
+
+  // Truncated mid-way through second feature (simulates finish_reason=length)
+  const truncated = `{"projectTitle":"سامانه","appSummary":"خلاصه برنامه","overviewStoryScript":"داستان کامل برنامه","overviewChapters":[{"title":"فصل ۱","summary":"شروع"}],"features":[{"id":"auth","title":"ورود","summary":"احراز هویت","category":"امنیت","entryNodeId":"n1","entryFile":"auth.ts","involvedNodeIds":["n1"],"involvedFiles":["auth.ts"],"outcomeSummary":"ورود موفق"},{"id":"pay","title":"پرداخت ناقص`;
+  const recovered = repairAndParseJsonObject(truncated);
+  assert.ok(recovered);
+  const normalized = normalizeProjectAnalysisResult(recovered, 'demo');
+  assert.ok(normalized);
+  assert.equal(normalized.projectTitle, 'سامانه');
+  assert.ok(Array.isArray(normalized.features));
+  assert.ok((normalized.features as unknown[]).length >= 1);
+
+  // Echoed JSON schema object must be rejected (null)
+  const echoedSchema = JSON.stringify({
+    type: 'object',
+    properties: { projectTitle: { type: 'string' } },
+    required: ['projectTitle'],
+  });
+  assert.equal(repairAndParseJsonObject(echoedSchema), null);
+});
+
+test('parseOpenAiSseDataLine captures finish_reason, refusal, and Responses API SSE events', () => {
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        choices: [{ delta: { content: '' }, finish_reason: 'length' }],
+      })
+    ),
+    { finishReason: 'length' }
+  );
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        choices: [{ delta: { refusal: 'Cannot process request' } }],
+      })
+    ),
+    { refusalMessage: 'Cannot process request' }
+  );
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        type: 'response.output_text.delta',
+        delta: '{"projectTitle":"OK"}',
+      })
+    ),
+    { textDelta: '{"projectTitle":"OK"}' }
+  );
+});
+
 
 

@@ -188,9 +188,10 @@ test('streamProjectAnalysisAcrossProviders retries OpenAI without response_forma
       onTextChunk: () => {},
     });
 
-    assert.equal(seenBodies.length, 2);
-    assert.ok(seenBodies[0].response_format);
-    assert.equal(seenBodies[1].response_format, undefined);
+    assert.equal(seenBodies.length, 3);
+    assert.equal((seenBodies[0].response_format as { type?: string }).type, 'json_schema');
+    assert.equal((seenBodies[1].response_format as { type?: string }).type, 'json_object');
+    assert.equal(seenBodies[2].response_format, undefined);
     assert.deepEqual(JSON.parse(result), { projectTitle: 'بدون json_object' });
   } finally {
     globalThis.fetch = originalFetch;
@@ -275,3 +276,124 @@ test('streamProjectAnalysisAcrossProviders throws Anthropic SSE error even witho
     globalThis.fetch = originalFetch;
   }
 });
+
+test('streamProjectAnalysisAcrossProviders recovers when OpenAI stream is truncated due to token limit', async () => {
+  const originalFetch = globalThis.fetch;
+  let callIndex = 0;
+  globalThis.fetch = (async (_url, init) => {
+    callIndex++;
+    const body = JSON.parse(String(init?.body || '{}')) as {
+      response_format?: { type?: string };
+      stream?: boolean;
+    };
+    if (body.response_format?.type === 'json_schema') {
+      return new Response(
+        JSON.stringify({ error: { message: 'json_schema is not supported by this endpoint' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (body.stream === true) {
+      return new Response(
+        sseStream([
+          'data: {"choices":[{"delta":{"content":"{\\"projectTitle\\":\\"پروژه تست\\",\\"appSummary\\":\\"خلاصه\\","}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"\\"features\\":[{\\"id\\":\\"a\\",\\"title\\":\\"ف\\"}"},"finish_reason":"length"}]}\n\n',
+        ]),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      );
+    }
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: {
+        type: 'object',
+        properties: { projectTitle: { type: 'string' }, appSummary: { type: 'string' }, features: { type: 'array' } },
+        required: ['projectTitle', 'appSummary', 'features'],
+      },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    });
+
+    assert.equal(callIndex, 2); // 1 rejected json_schema -> 1 json_object stream that repaired cleanly without extra call!
+    const parsed = JSON.parse(result);
+    assert.equal(parsed.projectTitle, 'پروژه تست');
+    assert.equal(parsed.features.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamProjectAnalysisAcrossProviders retries non-streaming OpenAI recovery when stream sends completely unparseable text', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (_url, init) => {
+    calls++;
+    const body = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
+    if (body.stream === true) {
+      return new Response(
+        sseStream([
+          'data: {"choices":[{"delta":{"content":"پاسخ متنی خراب بدون براکت"},"finish_reason":"stop"}]}\n\n',
+        ]),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: '{"projectTitle":"بازیابی کامل","appSummary":"خلاصه","overviewStoryScript":"داستان","overviewChapters":[],"features":[]}',
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: {
+        type: 'object',
+        properties: { projectTitle: { type: 'string' } },
+        required: ['projectTitle'],
+      },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    });
+
+    assert.equal(calls, 2);
+    assert.equal(JSON.parse(result).projectTitle, 'بازیابی کامل');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
