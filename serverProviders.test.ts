@@ -484,4 +484,140 @@ test('streamProjectAnalysisAcrossProviders recovers via non-streaming fallback w
   }
 });
 
+test('streamProjectAnalysisAcrossProviders keeps SSE alive past firstTextTimeoutMs while OpenAI thinking chunks stream', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    const encoder = new TextEncoder();
+    const slowThinkingStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"مرحله ۱"}}]}\n\n')
+        );
+        await new Promise((r) => setTimeout(r, 35));
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"مرحله ۲"}}]}\n\n')
+        );
+        await new Promise((r) => setTimeout(r, 35));
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"{\\"projectTitle\\":\\"پاسخ پس از استدلال\\",\\"features\\":[]}"},"finish_reason":"stop"}]}\n\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    return new Response(slowThinkingStream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-5',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: { type: 'object' },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+      streamTimeouts: {
+        connectTimeoutMs: 300,
+        firstTextTimeoutMs: 45, // Total thinking elapsed ~70ms > 45ms, saved by hasReceivedThinking!
+        idleChunkTimeoutMs: 120,
+        fallbackTimeoutMs: 300,
+      },
+    });
+
+    assert.equal(JSON.parse(result).projectTitle, 'پاسخ پس از استدلال');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('generateFeatureWalkthroughAcrossProviders streams OpenAI and recovers via non-streaming on stall', async () => {
+  const { generateFeatureWalkthroughAcrossProviders } = await import('./serverProviders.ts');
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+
+  globalThis.fetch = (async (_url, init) => {
+    calls++;
+    const body = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
+    if (body.stream === true) {
+      const hungStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Hang silently without any bytes
+        },
+      });
+      return new Response(hungStream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content:
+                '{"featureId":"auth","featureTitle":"احراز هویت","entryPointSummary":"ورود","completionSummary":"موفق","fullAudioScript":"داستان","steps":[]}',
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const hints: string[] = [];
+    const result = await generateFeatureWalkthroughAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test feature',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: { type: 'object' },
+      onStatusHint: (h) => hints.push(h),
+      streamTimeouts: {
+        connectTimeoutMs: 250,
+        firstTextTimeoutMs: 40,
+        idleChunkTimeoutMs: 40,
+        fallbackTimeoutMs: 300,
+      },
+    });
+
+    assert.equal(calls, 2);
+    assert.equal(JSON.parse(result).featureId, 'auth');
+    assert.ok(hints.some((h) => /تأخیر|مستقیم/.test(h)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('formatProviderRuntimeError returns HTTP 504 on timeout errors instead of 500', async () => {
+  const { formatProviderRuntimeError } = await import('./serverProviders.ts');
+  const err = new Error('اتصال به سرور OpenAI بیش از حد طول کشید (95 ثانیه).');
+  const formatted = formatProviderRuntimeError('openai', err, 'sk-test');
+  assert.equal(formatted.status, 504);
+  assert.match(formatted.message, /OpenAI/);
+});
+
 

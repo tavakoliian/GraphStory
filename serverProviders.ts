@@ -241,6 +241,15 @@ export function formatProviderRuntimeError(
       message: `کلید API برای سرویس ${label} تنظیم نشده است. از بخش تنظیمات (Settings) در بالای صفحه کلید خود را وارد کنید.`,
     };
   }
+  if (
+    err instanceof StreamStallError ||
+    /بیش از حد طول کشید|متوقف ماند|متوقف شد|timeout/i.test(msg)
+  ) {
+    return {
+      status: 504,
+      message: msg.startsWith("خطا") ? msg : `خطا در ارتباط با ${label}: ${msg}`,
+    };
+  }
   if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|network/i.test(msg)) {
     return {
       status: 502,
@@ -341,6 +350,7 @@ async function readSseLinesFromBody(
     firstTextTimeoutMs?: number;
     idleChunkTimeoutMs?: number;
     hasReceivedText?: () => boolean;
+    hasReceivedThinking?: () => boolean;
     hasSeenFinishReason?: () => boolean;
     providerLabel?: string;
   }
@@ -357,11 +367,15 @@ async function readSseLinesFromBody(
   try {
     while (!isAborted() && !stopEarly) {
       const hasText = opts?.hasReceivedText?.() ?? false;
+      const hasThinking = opts?.hasReceivedThinking?.() ?? false;
       const seenFinish = opts?.hasSeenFinishReason?.() ?? false;
 
       let stepTimeoutMs = idleChunkTimeoutMs;
       if (!hasText) {
-        const remainingFirstWindow = firstTextTimeoutMs - (Date.now() - startedAt);
+        const effectiveFirstWindowMs = hasThinking
+          ? Math.max(firstTextTimeoutMs, 65_000)
+          : firstTextTimeoutMs;
+        const remainingFirstWindow = effectiveFirstWindowMs - (Date.now() - startedAt);
         if (remainingFirstWindow <= 0) {
           throw new StreamStallError(`استریم ${label} پیش از شروع تولید متن متوقف ماند.`);
         }
@@ -841,6 +855,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
   if (execConfig.provider === "openai") {
     onStatusHint?.("در حال ارسال درخواست تحلیل به OpenAI...");
     let accumulated = "";
+    let receivedThinking = false;
     let finishReason: string | undefined;
     let refusalMessage: string | undefined;
     let usedNonStreamingFallback = false;
@@ -890,6 +905,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
               finishReason = delta.finishReason;
             }
             if (delta.thinkingDelta) {
+              receivedThinking = true;
               onThoughtHint(delta.thinkingDelta);
             }
             if (delta.textDelta) {
@@ -904,6 +920,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
             firstTextTimeoutMs,
             idleChunkTimeoutMs,
             hasReceivedText: () => accumulated.length > 0,
+            hasReceivedThinking: () => receivedThinking,
             hasSeenFinishReason: () => Boolean(finishReason),
             providerLabel: "OpenAI",
           }
@@ -985,6 +1002,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
   // Anthropic Messages API (streaming SSE + stall/JSON-repair non-streaming recovery)
   onStatusHint?.("در حال ارسال درخواست تحلیل به Anthropic...");
   let accumulated = "";
+  let receivedThinking = false;
   let stopReason: string | undefined;
   let usedNonStreamingFallback = false;
   let streamStalledReason: string | undefined;
@@ -1027,6 +1045,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
             stopReason = delta.finishReason;
           }
           if (delta.thinkingDelta) {
+            receivedThinking = true;
             onThoughtHint(delta.thinkingDelta);
           }
           if (delta.textDelta) {
@@ -1041,6 +1060,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
           firstTextTimeoutMs,
           idleChunkTimeoutMs,
           hasReceivedText: () => accumulated.length > 0,
+          hasReceivedThinking: () => receivedThinking,
           hasSeenFinishReason: () => Boolean(stopReason),
           providerLabel: "Anthropic",
         }
@@ -1110,90 +1130,46 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
   systemInstruction: string;
   level: ReasoningLevel;
   schema: Record<string, unknown>;
+  isAborted?: () => boolean;
+  onStartThinking?: () => void;
+  onThoughtHint?: (hint?: string) => void;
+  onTextChunk?: (delta: string) => void;
+  onStatusHint?: (hint: string) => void;
+  streamTimeouts?: StreamTimeoutOptions;
 }): Promise<string> {
-  const { execConfig, defaultAiClient, prompt, systemInstruction, level, schema } = params;
-  const featureTimeoutMs = 95_000;
-
-  if (execConfig.provider === "gemini") {
-    const client = execConfig.usedServerFallbackKey
-      ? defaultAiClient
-      : createGeminiClient(execConfig.apiKey);
-
-    if (execConfig.model.startsWith("gemini-4")) {
-      const interaction = await raceWithIdleTimeout(
-        client.interactions.create({
-          model: execConfig.model,
-          input: prompt,
-          system_instruction: systemInstruction,
-          generation_config: {
-            thinking_level: level,
-          },
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema,
-          },
-          store: false,
-        }),
-        featureTimeoutMs,
-        "تحلیل خط‌به‌خط قابلیت توسط جمینای بیش از حد طول کشید."
-      );
-      return extractJsonObjectText(interaction.output_text ?? "");
-    }
-
-    const response = await raceWithIdleTimeout(
-      client.models.generateContent({
-        model: execConfig.model,
-        contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: "application/json",
-          responseJsonSchema: schema,
-        },
-      }),
-      featureTimeoutMs,
-      "تحلیل خط‌به‌خط قابلیت توسط جمینای بیش از حد طول کشید."
-    );
-    return extractJsonObjectText(response.text ?? "");
-  }
-
-  if (!execConfig.apiKey) {
-    throw new Error("کلید API وارد نشده است.");
-  }
-
-  const fullSystem = buildJsonSchemaSystemPrompt(systemInstruction, schema);
-
-  if (execConfig.provider === "openai") {
-    const res = await sendOpenAiChatRequest({
-      baseUrl: execConfig.baseUrl,
-      apiKey: execConfig.apiKey,
-      model: execConfig.model,
-      fullSystem,
-      prompt,
-      stream: false,
-      schema,
-      level,
-      timeoutMs: featureTimeoutMs,
-    });
-    const rawText = await res.text();
-    const text = extractOpenAiMessageText(parseProviderJsonResponse(rawText, "OpenAI"));
-    const repaired = repairAndParseJsonObject(text);
-    return repaired ? JSON.stringify(repaired) : extractJsonObjectText(text);
-  }
-
-  // Anthropic Messages API
-  const res = await sendAnthropicMessageRequest({
-    baseUrl: execConfig.baseUrl,
-    apiKey: execConfig.apiKey,
-    model: execConfig.model,
-    fullSystem,
+  const {
+    execConfig,
+    defaultAiClient,
     prompt,
-    stream: false,
-    timeoutMs: featureTimeoutMs,
+    systemInstruction,
+    level,
+    schema,
+    isAborted = () => false,
+    onStartThinking = () => {},
+    onThoughtHint = () => {},
+    onTextChunk = () => {},
+    onStatusHint,
+    streamTimeouts,
+  } = params;
+
+  return streamProjectAnalysisAcrossProviders({
+    execConfig,
+    defaultAiClient,
+    prompt,
+    systemInstruction,
+    level,
+    schema,
+    isAborted,
+    onStartThinking,
+    onThoughtHint,
+    onTextChunk,
+    onStatusHint,
+    streamTimeouts: {
+      connectTimeoutMs: streamTimeouts?.connectTimeoutMs ?? 30_000,
+      firstTextTimeoutMs: streamTimeouts?.firstTextTimeoutMs ?? 45_000,
+      idleChunkTimeoutMs: streamTimeouts?.idleChunkTimeoutMs ?? 30_000,
+      fallbackTimeoutMs: streamTimeouts?.fallbackTimeoutMs ?? 95_000,
+    },
   });
-  const rawText = await res.text();
-  const text = extractAnthropicMessageText(parseProviderJsonResponse(rawText, "Anthropic"));
-  const repaired = repairAndParseJsonObject(text);
-  return repaired ? JSON.stringify(repaired) : extractJsonObjectText(text);
 }
 

@@ -282,38 +282,47 @@ export function collectFeatureSourceContext(
   feature: ProjectFeature,
   sourceFiles: Map<string, string>
 ): Record<string, string> {
-  const candidateFiles = new Set<string>();
+  const candidates: Array<{ filePath: string; maxLines: number }> = [];
+  const seenCandidates = new Set<string>();
 
-  if (feature.entryFile) candidateFiles.add(feature.entryFile);
-  for (const f of feature.involvedFiles) candidateFiles.add(f);
+  const pushCandidate = (filePath: string | undefined, maxLines: number) => {
+    if (!filePath || shouldIgnorePath(filePath)) return;
+    const norm = normalizeRelativePath(filePath).replace(/^\.\//, '');
+    if (!norm || seenCandidates.has(norm)) return;
+    seenCandidates.add(norm);
+    candidates.push({ filePath: norm, maxLines });
+  };
+
+  pushCandidate(feature.entryFile, 220);
+  for (const f of feature.involvedFiles) {
+    pushCandidate(f, 150);
+  }
   for (const node of subgraphNodes) {
     if (node.source_file && !node.source_file.endsWith('package.json')) {
-      candidateFiles.add(node.source_file);
+      pushCandidate(node.source_file, 100);
     }
   }
 
   const result: Record<string, string> = {};
   let totalChars = 0;
-  const MAX_TOTAL_CHARS = 58_000;
+  const MAX_FILES = 6;
+  const MAX_TOTAL_CHARS = 24_000;
 
-  for (const fileCandidate of candidateFiles) {
-    if (Object.keys(result).length >= 10 || totalChars >= MAX_TOTAL_CHARS) break;
-    if (shouldIgnorePath(fileCandidate)) continue;
-    const resolved = resolveSourceFileContent(fileCandidate, sourceFiles);
-    if (!resolved) continue;
+  for (const { filePath, maxLines } of candidates) {
+    if (Object.keys(result).length >= MAX_FILES || totalChars >= MAX_TOTAL_CHARS) break;
+    const resolved = resolveSourceFileContent(filePath, sourceFiles);
+    if (!resolved || result[resolved.path] !== undefined) continue;
 
-    // Limit very long files to first 260 lines cleanly
-    const lines = resolved.content.split(/\r?\n/).slice(0, 260);
-    const numbered = lines
-      .map((line, idx) => `${idx + 1}: ${line}`)
-      .join('\n');
+    const lines = resolved.content.split(/\r?\n/).slice(0, maxLines);
+    const numbered = lines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
 
-    if (totalChars + numbered.length <= MAX_TOTAL_CHARS) {
+    const remaining = MAX_TOTAL_CHARS - totalChars;
+    if (numbered.length <= remaining) {
       result[resolved.path] = numbered;
       totalChars += numbered.length;
-    } else if (Object.keys(result).length === 0) {
-      const sliced = numbered.slice(0, MAX_TOTAL_CHARS);
-      result[resolved.path] = sliced;
+    } else if (Object.keys(result).length === 0 || remaining >= 1_200) {
+      result[resolved.path] = numbered.slice(0, remaining);
+      totalChars += remaining;
       break;
     }
   }

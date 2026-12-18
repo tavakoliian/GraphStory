@@ -12,6 +12,7 @@ import {
   sanitizeApiKey,
   sanitizeDigestForAI,
   sanitizeFeaturePayload,
+  sliceJsonArrayContentAfterKey,
   type AiStreamPhase,
 } from "./serverHelpers.ts";
 import {
@@ -551,10 +552,10 @@ app.post("/api/analyze-feature", async (req, res) => {
       "۱. ممنوعیت مطلق اسم‌خوانیِ صرف: هرگز در narration، lineExplanations یا fullAudioScript صرفاً نام تابع، متد یا فایل را تکرار نکنید (مثلاً ننویسید «این خط تابع validateToken را صدا می‌زند» یا «سپس متد saveOrder اجرا می‌شود»). اگر نام یک تابع یا متغیر می‌آید، حتماً باید به زبان ساده توضیح دهید آن کد دقیقاً چه کاری انجام می‌دهد، چرا اینجا لازم است و چه داده‌ای را تغییر می‌دهد.",
       "۲. ترتیب و شناسه گره‌ها: گام‌ها را دقیقاً از اولین نقطه ورود (stepIndex = 1) تا پایان (completion) مرتب کنید. مقدار nodeId در هر گام باید دقیقاً یکی از idهای داخل subgraphNodes زیر باشد و fromNodeId گره گام قبلی در زنجیره باشد.",
       hasRealFiles
-        ? "۳. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، یک قطعه کد متمرکز و معنادار (حدود ۶ تا ۱۴ خط از کد واقعی فایل) در codeSnippet قرار دهید که startLine و endLine دقیقاً منطبق با شماره خط‌های واقعی فایل باشند. سپس برای تک‌تک خطوط معنادار و غیرخالی داخل آن قطعه کد (بدون جا انداختن خط‌های کلیدی)، در lineExplanations توضیح بنویسید."
-        : "۳. فایل‌های سورس‌کد در دسترس نیستند (حالت پیش‌نمایش نمونه). بر اساس ساختار گراف، یک قطعه کد شبه‌واقعی خوانا و مستند (۶ تا ۱۲ خط) تولید کنید، در خط اول با کامنت مشخص کنید که بازسازی‌شده از گراف است، و برای تک‌تک خطوط آن توضیح خط‌به‌خط عمیق بنویسید.",
-      "۴. استاندارد توضیح هر خط کد (explanation داخل lineExplanations): هر توضیح باید ۲ تا ۳ جمله کامل و روشن فارسی باشد و دقیقاً بگوید: (الف) این خط چه عملیاتی روی چه متغیر/داده‌ای انجام می‌دهد، (ب) چرا این خط، شرط یا فراخوانی اینجا وجود دارد و اگر نباشد چه خطری یا خطایی رخ می‌دهد، و (پ) حاصل این خط چگونه در خط‌های بعدی استفاده می‌شود.",
-      "۵. استاندارد روایت صوتی هر گام (narration): برای هر گام ۴ تا ۶ جمله فارسی روان، داستانی و آموزشی (بدون علامت مارک‌داون یا بکتیک) بنویسید که منطق واقعی این بخش از کد، چرایی تصمیم‌ها، اعتبارسنجی‌ها و مسیر جابه‌جایی داده را طوری توضیح دهد که شنونده بدون دیدن کد هم بفهمد پشت صحنه چه اتفاقی می‌افتد و چرا.",
+        ? "۳. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، یک قطعه کد متمرکز و معنادار (حدود ۵ تا ۱۰ خط کلیدی و معنادار از کد واقعی فایل) در codeSnippet قرار دهید که startLine و endLine دقیقاً منطبق با شماره خط‌های واقعی فایل باشند. سپس برای خطوط کلیدی و معنادار داخل آن قطعه کد، در lineExplanations توضیح بنویسید."
+        : "۳. فایل‌های سورس‌کد در دسترس نیستند (حالت پیش‌نمایش نمونه). بر اساس ساختار گراف، یک قطعه کد شبه‌واقعی خوانا و مستند (۵ تا ۹ خط) تولید کنید، در خط اول با کامنت مشخص کنید که بازسازی‌شده از گراف است، و برای خطوط کلیدی آن توضیح خط‌به‌خط عمیق بنویسید.",
+      "۴. استاندارد توضیح هر خط کد (explanation داخل lineExplanations): هر توضیح باید ۲ جمله کامل و روشن فارسی باشد و دقیقاً بگوید: (الف) این خط چه عملیاتی روی چه متغیر/داده‌ای انجام می‌دهد، (ب) چرا این خط/شرط/فراخوانی اینجا ضروری است و حاصل آن چگونه در ادامه استفاده می‌شود.",
+      "۵. استاندارد روایت صوتی هر گام (narration): برای هر گام ۳ تا ۵ جمله فارسی روان، داستانی و آموزشی (بدون علامت مارک‌داون یا بکتیک) بنویسید که منطق واقعی این بخش از کد، چرایی تصمیم‌ها، اعتبارسنجی‌ها و مسیر جابه‌جایی داده را طوری توضیح دهد که شنونده بدون دیدن کد هم بفهمد پشت صحنه چه اتفاقی می‌افتد و چرا.",
       "۶. در fullAudioScript کل داستان این قابلیت را از لحظه ورود درخواست تا خروجی نهایی در یک متن پیوسته و خوش‌آهنگ بدون علائم مارک‌داون و بدون فهرست‌کردن خشکِ اسامی توابع جمع‌بندی کنید.",
       "",
       "گره‌های زیرگراف (subgraphNodes):",
@@ -643,20 +644,128 @@ app.post("/api/analyze-feature", async (req, res) => {
       ],
     };
 
-    const rawText = (
-      await generateFeatureWalkthroughAcrossProviders({
-        execConfig,
-        defaultAiClient: ai,
-        prompt,
-        systemInstruction:
-          "فقط JSON ساختاریافته مطابق schema برگردان. تو یک مربی ارشد نرم‌افزار و قصه‌گوی فنی هستی: از تکرار خشک و سطحی نام توابع یا متدها شدیداً پرهیز کن. برای تک‌تک خطوط کد و در کل روایت‌های صوتی، با زبان فارسی دقیق و آموزشی توضیح بده کد «چه کاری» انجام می‌دهد، «چرا» این خط لازم است و «چه تغییری» در داده یا وضعیت برنامه ایجاد می‌کند. ترتیب گام‌ها باید کاملاً منظم از entry به execution و در نهایت completion باشد.",
-        level,
-        schema: featureSchema,
-      })
-    ).trim();
+    const wantsStream =
+      typeof req.headers.accept === "string" &&
+      req.headers.accept.includes("application/x-ndjson");
+
+    let clientClosed = false;
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        clientClosed = true;
+      }
+    });
+
+    if (wantsStream) {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+    }
+
+    const writeStreamEvent = (payload: Record<string, unknown>) => {
+      if (!wantsStream || clientClosed || res.writableEnded) return;
+      res.write(`${JSON.stringify(payload)}\n`);
+    };
+
+    const startedAt = Date.now();
+    const getElapsedSeconds = () => Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+
+    let phase: AiStreamPhase = "connecting";
+    let accumulatedText = "";
+    let statusHint: string | undefined;
+    let lastEmitAt = 0;
+    let lastStepsCount = 0;
+
+    const countDiscoveredSteps = (partial: string): number => {
+      const stepsSlice = sliceJsonArrayContentAfterKey(partial, "steps");
+      if (!stepsSlice) return 0;
+      const matches = stepsSlice.match(/"stepIndex"\s*:/g);
+      return matches ? matches.length : 0;
+    };
+
+    const emitProgress = (force = false) => {
+      if (!wantsStream || clientClosed || res.writableEnded) return;
+      const now = Date.now();
+      const discoveredStepsCount = countDiscoveredSteps(accumulatedText);
+      if (!force && discoveredStepsCount === lastStepsCount && now - lastEmitAt < 180) {
+        return;
+      }
+      lastEmitAt = now;
+      lastStepsCount = discoveredStepsCount;
+      writeStreamEvent({
+        type: "progress",
+        progress: {
+          phase,
+          elapsedSeconds: getElapsedSeconds(),
+          streamedChars: accumulatedText.length,
+          discoveredStepsCount,
+          ...(statusHint ? { statusHint } : {}),
+        },
+      });
+    };
+
+    if (wantsStream) {
+      emitProgress(true);
+    }
+
+    const heartbeat = wantsStream
+      ? setInterval(() => {
+          emitProgress(true);
+        }, 1400)
+      : null;
+
+    let rawText = "";
+    try {
+      rawText = (
+        await generateFeatureWalkthroughAcrossProviders({
+          execConfig,
+          defaultAiClient: ai,
+          prompt,
+          systemInstruction:
+            "فقط JSON ساختاریافته مطابق schema برگردان. تو یک مربی ارشد نرم‌افزار و قصه‌گوی فنی هستی: از تکرار خشک و سطحی نام توابع یا متدها شدیداً پرهیز کن. برای خطوط کلیدی کد و در کل روایت‌های صوتی، با زبان فارسی دقیق و آموزشی توضیح بده کد «چه کاری» انجام می‌دهد، «چرا» این خط لازم است و «چه تغییری» در داده یا وضعیت برنامه ایجاد می‌کند. ترتیب گام‌ها باید کاملاً منظم از entry به execution و در نهایت completion باشد.",
+          level,
+          schema: featureSchema,
+          isAborted: () => clientClosed,
+          onStatusHint: (hint) => {
+            statusHint = hint;
+            emitProgress(true);
+          },
+          onStartThinking: () => {
+            if (phase === "connecting") {
+              phase = "thinking";
+              emitProgress(true);
+            }
+          },
+          onThoughtHint: () => {
+            if (phase === "connecting") {
+              phase = "thinking";
+              emitProgress(true);
+            }
+          },
+          onTextChunk: (delta) => {
+            phase = "generating";
+            accumulatedText += delta;
+            emitProgress(false);
+          },
+        })
+      ).trim();
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+    }
+
+    if (clientClosed) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
 
     if (!rawText) {
-      res.status(502).json({ error: "تحلیل مسیر قابلیت از مدل هوش مصنوعی دریافت نشد." });
+      const msg = "تحلیل مسیر قابلیت از مدل هوش مصنوعی دریافت نشد.";
+      if (wantsStream) {
+        writeStreamEvent({ type: "error", error: msg });
+        res.end();
+      } else {
+        res.status(502).json({ error: msg });
+      }
       return;
     }
 
@@ -664,23 +773,40 @@ app.post("/api/analyze-feature", async (req, res) => {
     if (!parsed) {
       const providerLabel =
         execProvider === "openai" ? "OpenAI" : execProvider === "anthropic" ? "Anthropic" : "Gemini";
-      res.status(502).json({
-        error: `خروجی مدل ${providerLabel} برای تحلیل این قابلیت ساختار JSON معتبری نداشت. لطفاً دوباره تلاش کنید یا مدل دیگری انتخاب کنید.`,
-      });
+      const msg = `خروجی مدل ${providerLabel} برای تحلیل این قابلیت ساختار JSON معتبری نداشت. لطفاً دوباره تلاش کنید یا مدل دیگری انتخاب کنید.`;
+      if (wantsStream) {
+        writeStreamEvent({ type: "error", error: msg });
+        res.end();
+      } else {
+        res.status(502).json({ error: msg });
+      }
       return;
     }
+
     const normalizedWalkthrough = normalizeFeatureWalkthroughResult(
       parsed,
       cleanSubgraphNodes as Array<Record<string, unknown>>
     );
-    res.json({
+    const resultPayload = {
       ...normalizedWalkthrough,
       subgraphNodes: cleanSubgraphNodes,
       subgraphEdges: cleanSubgraphEdges,
-    });
+    };
+
+    if (wantsStream) {
+      writeStreamEvent({ type: "result", data: resultPayload });
+      res.end();
+    } else {
+      res.json(resultPayload);
+    }
   } catch (err) {
     const friendly = formatProviderRuntimeError(execProvider, err, execApiKey);
-    res.status(friendly.status).json({ error: friendly.message });
+    if (!res.headersSent) {
+      res.status(friendly.status).json({ error: friendly.message });
+    } else if (!res.writableEnded) {
+      res.write(`${JSON.stringify({ type: "error", error: friendly.message })}\n`);
+      res.end();
+    }
   }
 });
 
