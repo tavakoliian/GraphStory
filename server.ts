@@ -6,14 +6,15 @@ import { GoogleGenAI } from "@google/genai";
 import {
   extractFriendlyGeminiError,
   extractStreamedAnalysisProgress,
+  extractStreamedFeatureProgress,
   normalizeFeatureWalkthroughResult,
   normalizeProjectAnalysisResult,
   repairAndParseJsonObject,
   sanitizeApiKey,
   sanitizeDigestForAI,
   sanitizeFeaturePayload,
-  sliceJsonArrayContentAfterKey,
   type AiStreamPhase,
+  type FeatureStreamProgressSnapshot,
 } from "./serverHelpers.ts";
 import {
   checkProviderAndFetchModels,
@@ -404,6 +405,7 @@ app.post("/api/analyze-project", async (req, res) => {
         },
         onTextChunk: (delta) => {
           phase = "generating";
+          statusHint = undefined;
           accumulatedText += delta;
           const snapshot = extractStreamedAnalysisProgress(
             accumulatedText,
@@ -523,48 +525,45 @@ app.post("/api/analyze-feature", async (req, res) => {
 
     const hasRealFiles = Object.keys(cleanSourceFiles).length > 0;
 
-    const compactNodes = cleanSubgraphNodes.map((n: Record<string, unknown>) => ({
+    const compactNodes = cleanSubgraphNodes.slice(0, 18).map((n: Record<string, unknown>) => ({
       id: n.id,
       label: n.label,
       source_file: n.source_file,
-      degree: n.degree,
     }));
 
-    const compactEdges = cleanSubgraphEdges.map(
-      (e: Record<string, unknown>) => ({
+    const compactEdges = cleanSubgraphEdges
+      .filter((e: Record<string, unknown>) => e.label !== "contains")
+      .slice(0, 35)
+      .map((e: Record<string, unknown>) => ({
         from: e.from,
         to: e.to,
         label: e.label,
-      })
-    );
+      }));
 
+    const stepsTarget = level === "high" ? "۵ تا ۶ گام منظم" : "۳ تا ۵ گام منظم و متمرکز";
     const prompt = [
       `پروژه: ${projectName || "نامشخص"}`,
-      `قابلیت انتخاب‌شده: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
-      `سطح استدلال انتخابی (${plan.title}): ${plan.systemHint}`,
+      `قابلیت: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
+      `سطح استدلال (${plan.title}): ${plan.systemHint}`,
       "",
-      `وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی، آموزشی و کاملاً عمیق از مسیر اجرای این قابلیت است. مسیر باید در ${plan.walkthroughStepsRange} دقیقاً به ترتیب زمانیِ از لحظه ورود درخواست تا پایان اجرا مرتب شود:`,
-      "- گام اول حتماً با phase برابر 'entry' باشد: دقیقاً توضیح دهد درخواست کاربر کجا و با چه داده‌ای وارد سیستم می‌شود و چرا این نقطه ورودی این ورودی‌ها را می‌گیرد.",
-      "- گام‌های میانی با phase برابر 'execution' باشند (به ترتیب دقیق اجرای واقعی از ۱ به بالا): نشان دهند در هر مرحله چه منطقی اجرا می‌شود، چه شرط‌ها یا تبدیل‌هایی روی داده انجام می‌گیرد و چرا این گام پیش از گام بعدی ضروری است.",
-      "- گام آخر حتماً با phase برابر 'completion' باشد: نشان دهد نتیجه نهایی چگونه آماده می‌شود، کجا ذخیره یا برگردانده می‌شود و کاربر چه خروجی‌ای دریافت می‌کند.",
+      `یک مسیر گام‌به‌گام از ورود درخواست تا نتیجه نهایی در ${stepsTarget} طراحی کن:`,
+      "- گام ۱ با phase='entry' (ورود درخواست و ورودی‌ها)، گام‌های میانی با phase='execution' (منطق و تبدیل داده به ترتیب اجرا)، و گام آخر با phase='completion' (خروجی نهایی/ذخیره‌سازی).",
       "",
-      "قواعد اکید و الزامی (بسیار مهم):",
-      "۱. ممنوعیت مطلق اسم‌خوانیِ صرف: هرگز در narration، lineExplanations یا fullAudioScript صرفاً نام تابع، متد یا فایل را تکرار نکنید (مثلاً ننویسید «این خط تابع validateToken را صدا می‌زند» یا «سپس متد saveOrder اجرا می‌شود»). اگر نام یک تابع یا متغیر می‌آید، حتماً باید به زبان ساده توضیح دهید آن کد دقیقاً چه کاری انجام می‌دهد، چرا اینجا لازم است و چه داده‌ای را تغییر می‌دهد.",
-      "۲. ترتیب و شناسه گره‌ها: گام‌ها را دقیقاً از اولین نقطه ورود (stepIndex = 1) تا پایان (completion) مرتب کنید. مقدار nodeId در هر گام باید دقیقاً یکی از idهای داخل subgraphNodes زیر باشد و fromNodeId گره گام قبلی در زنجیره باشد.",
+      "قواعد الزامی:",
+      "۱. ممنوعیت اسم‌خوانیِ صرف: در narration، lineExplanations و fullAudioScript هرگز فقط نام تابع یا متد را نگو؛ دقیق توضیح بده هر بخش چه کاری انجام می‌دهد، چه داده‌ای تغییر می‌کند و چرا لازم است.",
+      "۲. هر nodeId باید دقیقاً یکی از idهای subgraphNodes باشد و fromNodeId گره گام قبلی در زنجیره باشد.",
       hasRealFiles
-        ? "۳. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، یک قطعه کد متمرکز و معنادار (حدود ۵ تا ۱۰ خط کلیدی و معنادار از کد واقعی فایل) در codeSnippet قرار دهید که startLine و endLine دقیقاً منطبق با شماره خط‌های واقعی فایل باشند. سپس برای خطوط کلیدی و معنادار داخل آن قطعه کد، در lineExplanations توضیح بنویسید."
-        : "۳. فایل‌های سورس‌کد در دسترس نیستند (حالت پیش‌نمایش نمونه). بر اساس ساختار گراف، یک قطعه کد شبه‌واقعی خوانا و مستند (۵ تا ۹ خط) تولید کنید، در خط اول با کامنت مشخص کنید که بازسازی‌شده از گراف است، و برای خطوط کلیدی آن توضیح خط‌به‌خط عمیق بنویسید.",
-      "۴. استاندارد توضیح هر خط کد (explanation داخل lineExplanations): هر توضیح باید ۲ جمله کامل و روشن فارسی باشد و دقیقاً بگوید: (الف) این خط چه عملیاتی روی چه متغیر/داده‌ای انجام می‌دهد، (ب) چرا این خط/شرط/فراخوانی اینجا ضروری است و حاصل آن چگونه در ادامه استفاده می‌شود.",
-      "۵. استاندارد روایت صوتی هر گام (narration): برای هر گام ۳ تا ۵ جمله فارسی روان، داستانی و آموزشی (بدون علامت مارک‌داون یا بکتیک) بنویسید که منطق واقعی این بخش از کد، چرایی تصمیم‌ها، اعتبارسنجی‌ها و مسیر جابه‌جایی داده را طوری توضیح دهد که شنونده بدون دیدن کد هم بفهمد پشت صحنه چه اتفاقی می‌افتد و چرا.",
-      "۶. در fullAudioScript کل داستان این قابلیت را از لحظه ورود درخواست تا خروجی نهایی در یک متن پیوسته و خوش‌آهنگ بدون علائم مارک‌داون و بدون فهرست‌کردن خشکِ اسامی توابع جمع‌بندی کنید.",
+        ? "۳. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، ۴ تا ۷ خط کلیدی از کد واقعی در codeSnippet بگذار (با startLine و endLine دقیقاً منطبق با شماره خطوط فایل) و در lineExplanations برای ۳ تا ۵ خط کلیدی آن، هر خط را در ۱ تا ۲ جمله فارسی دقیق (چه کاری + چرا) توضیح بده."
+        : "۳. بدون سورس‌کد واقعی (پیش‌نمایش گراف): یک قطعه کد خوانای ۴ تا ۶ خطی بازسازی‌شده تولید کن (خط اول کامنت بازسازی) و برای ۳ خط کلیدی آن توضیح چه کاری + چرا بنویس.",
+      "۴. برای narration هر گام ۲ تا ۴ جمله فارسی روان (بدون مارک‌داون/بکتیک) و برای fullAudioScript یک جمع‌بندی داستانی ۴ تا ۶ جمله‌ای پیوسته بنویس.",
       "",
-      "گره‌های زیرگراف (subgraphNodes):",
+      "گره‌های زیرگراف:",
       JSON.stringify(compactNodes),
       "",
-      "یال‌های زیرگراف (subgraphEdges):",
+      "یال‌های اجرایی زیرگراف:",
       JSON.stringify(compactEdges),
       "",
-      hasRealFiles ? "سورس‌کد واقعی فایل‌های مرتبط (با شماره خط):" : "",
+      hasRealFiles ? "سورس‌کد مرتبط (با شماره خط):" : "",
       hasRealFiles ? JSON.stringify(cleanSourceFiles) : "",
     ]
       .filter(Boolean)
@@ -669,38 +668,63 @@ app.post("/api/analyze-feature", async (req, res) => {
 
     const startedAt = Date.now();
     const getElapsedSeconds = () => Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    const providerLabel =
+      execProvider === "openai" ? "OpenAI" : execProvider === "anthropic" ? "Anthropic" : "Gemini";
 
     let phase: AiStreamPhase = "connecting";
     let accumulatedText = "";
     let statusHint: string | undefined;
+    let lastThoughtHint: string | undefined;
+    let thinkingCount = 0;
+    let firstTextByteAt: number | null = null;
     let lastEmitAt = 0;
     let lastStepsCount = 0;
+    let lastSummaryFound = false;
+    let lastAudioFound = false;
+    let maxEmittedPercent = 0;
 
-    const countDiscoveredSteps = (partial: string): number => {
-      const stepsSlice = sliceJsonArrayContentAfterKey(partial, "steps");
-      if (!stepsSlice) return 0;
-      const matches = stepsSlice.match(/"stepIndex"\s*:/g);
-      return matches ? matches.length : 0;
+    const buildSnapshot = (): FeatureStreamProgressSnapshot => {
+      const receiveSpeedBps =
+        firstTextByteAt !== null && accumulatedText.length > 0
+          ? Math.round((accumulatedText.length * 1000) / Math.max(400, Date.now() - firstTextByteAt))
+          : 0;
+      const snap = extractStreamedFeatureProgress({
+        partialJson: accumulatedText,
+        phase,
+        thinkingCount,
+        thoughtHint: lastThoughtHint,
+        elapsedSeconds: getElapsedSeconds(),
+        receiveSpeedBps,
+        providerLabel,
+        model: execConfig.model,
+        statusHint,
+      });
+      const clampedPercent = Math.max(maxEmittedPercent, snap.percent);
+      maxEmittedPercent = clampedPercent;
+      return {
+        ...snap,
+        percent: clampedPercent,
+      };
     };
 
     const emitProgress = (force = false) => {
       if (!wantsStream || clientClosed || res.writableEnded) return;
+      const snapshot = buildSnapshot();
       const now = Date.now();
-      const discoveredStepsCount = countDiscoveredSteps(accumulatedText);
-      if (!force && discoveredStepsCount === lastStepsCount && now - lastEmitAt < 180) {
+      const milestoneChanged =
+        snapshot.discoveredStepsCount > lastStepsCount ||
+        snapshot.hasSummary !== lastSummaryFound ||
+        snapshot.hasAudioScript !== lastAudioFound;
+      if (!force && !milestoneChanged && now - lastEmitAt < 140) {
         return;
       }
       lastEmitAt = now;
-      lastStepsCount = discoveredStepsCount;
+      lastStepsCount = snapshot.discoveredStepsCount;
+      lastSummaryFound = snapshot.hasSummary;
+      lastAudioFound = snapshot.hasAudioScript;
       writeStreamEvent({
         type: "progress",
-        progress: {
-          phase,
-          elapsedSeconds: getElapsedSeconds(),
-          streamedChars: accumulatedText.length,
-          discoveredStepsCount,
-          ...(statusHint ? { statusHint } : {}),
-        },
+        progress: snapshot,
       });
     };
 
@@ -710,8 +734,12 @@ app.post("/api/analyze-feature", async (req, res) => {
 
     const heartbeat = wantsStream
       ? setInterval(() => {
+          if (clientClosed) return;
+          if (phase === "thinking") {
+            thinkingCount += 1;
+          }
           emitProgress(true);
-        }, 1400)
+        }, 1200)
       : null;
 
     let rawText = "";
@@ -736,14 +764,18 @@ app.post("/api/analyze-feature", async (req, res) => {
               emitProgress(true);
             }
           },
-          onThoughtHint: () => {
-            if (phase === "connecting") {
-              phase = "thinking";
-              emitProgress(true);
-            }
+          onThoughtHint: (hint) => {
+            phase = "thinking";
+            thinkingCount += 1;
+            if (hint) lastThoughtHint = hint;
+            emitProgress(false);
           },
           onTextChunk: (delta) => {
             phase = "generating";
+            statusHint = undefined;
+            if (firstTextByteAt === null) {
+              firstTextByteAt = Date.now();
+            }
             accumulatedText += delta;
             emitProgress(false);
           },
@@ -771,8 +803,6 @@ app.post("/api/analyze-feature", async (req, res) => {
 
     const parsed = repairAndParseJsonObject(rawText);
     if (!parsed) {
-      const providerLabel =
-        execProvider === "openai" ? "OpenAI" : execProvider === "anthropic" ? "Anthropic" : "Gemini";
       const msg = `خروجی مدل ${providerLabel} برای تحلیل این قابلیت ساختار JSON معتبری نداشت. لطفاً دوباره تلاش کنید یا مدل دیگری انتخاب کنید.`;
       if (wantsStream) {
         writeStreamEvent({ type: "error", error: msg });
@@ -794,6 +824,14 @@ app.post("/api/analyze-feature", async (req, res) => {
     };
 
     if (wantsStream) {
+      accumulatedText = rawText;
+      writeStreamEvent({
+        type: "progress",
+        progress: {
+          ...buildSnapshot(),
+          percent: 100,
+        },
+      });
       writeStreamEvent({ type: "result", data: resultPayload });
       res.end();
     } else {
@@ -905,9 +943,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+  httpServer.requestTimeout = 300_000;
+  httpServer.headersTimeout = 60_000;
 }
 
 startServer();

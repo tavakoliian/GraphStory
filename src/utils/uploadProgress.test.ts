@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   INITIAL_AI_PROGRESS,
+  INITIAL_FEATURE_PROGRESS,
   calculateTransferSpeedBps,
   computeEtaSeconds,
   computeReadingProgress,
@@ -10,6 +11,7 @@ import {
   formatEta,
   formatTransferSpeed,
   getAiAnalysisStageLabel,
+  getFeatureAnalysisStageLabel,
 } from './uploadProgress';
 
 test('calculateTransferSpeedBps calculates bytes per second safely', () => {
@@ -64,3 +66,37 @@ test('formatBytes, formatTransferSpeed, and formatEta format human-readable stri
   assert.equal(formatEta(computeEtaSeconds(5000, 1000)), '5 ثانیه');
   assert.equal(formatEta(75), '1 دقیقه و 15 ثانیه');
 });
+
+test('getFeatureAnalysisStageLabel reflects OpenAI/provider milestones cleanly', () => {
+  assert.match(
+    getFeatureAnalysisStageLabel({ ...INITIAL_FEATURE_PROGRESS, providerLabel: 'OpenAI' }),
+    /OpenAI/
+  );
+  assert.match(
+    getFeatureAnalysisStageLabel({
+      ...INITIAL_FEATURE_PROGRESS,
+      phase: 'thinking',
+      providerLabel: 'OpenAI',
+    }),
+    /OpenAI/
+  );
+  assert.match(
+    getFeatureAnalysisStageLabel({
+      ...INITIAL_FEATURE_PROGRESS,
+      phase: 'generating',
+      hasSteps: true,
+      discoveredStepsCount: 3,
+      providerLabel: 'Anthropic',
+    }),
+    /3 گام.*Anthropic|Anthropic.*3 گام/
+  );
+  assert.match(
+    getFeatureAnalysisStageLabel({
+      ...INITIAL_FEATURE_PROGRESS,
+      phase: 'done',
+      providerLabel: 'Gemini',
+    }),
+    /تکمیل شد/
+  );
+});
+

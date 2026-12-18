@@ -1,48 +1,98 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GoogleGenAI } from '@google/genai';
-import { streamProjectAnalysisAcrossProviders } from './serverProviders.ts';
-
-function sseStream(chunks: string[]): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const chunk of chunks) {
-        controller.enqueue(encoder.encode(chunk));
-      }
-      controller.close();
-    },
-  });
-}
+import {
+  formatProviderRuntimeError,
+  generateFeatureWalkthroughAcrossProviders,
+  streamProjectAnalysisAcrossProviders,
+} from './serverProviders.ts';
 
 const dummyAi = new GoogleGenAI({ apiKey: 'test-key' });
 
-test('streamProjectAnalysisAcrossProviders streams OpenAI SSE chunks including final unflushed line', async () => {
+test('streamProjectAnalysisAcrossProviders calls OpenAI directly with stream=false and json_object', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
+  let capturedBody: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_url, init) => {
+    capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
     return new Response(
-      sseStream([
-        'data: {"choices":[{"delta":{"reasoning_content":"بررسی ساختار"}}]}\n\n',
-        'data: {"choices":[{"delta":{"content":"{\\"projectTitle\\":\\"دمو\\","}}]}\n',
-        // Final line intentionally without trailing newline
-        'data: {"choices":[{"delta":{"content":"\\"features\\":[]}"}}]}',
-      ]),
-      {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      }
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: '{"projectTitle":"پروژه تست مستقیم","features":[]}',
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
     );
   }) as typeof fetch;
 
   try {
-    const hints: string[] = [];
     const chunks: string[] = [];
     const result = await streamProjectAnalysisAcrossProviders({
       execConfig: {
         provider: 'openai',
         apiKey: 'sk-test',
         baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o',
+        model: 'openai/gpt-5',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'medium',
+      schema: { type: 'object' },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: (c) => chunks.push(c),
+    });
+
+    assert.equal(capturedBody?.['stream'], false);
+    assert.deepEqual(capturedBody?.['response_format'], { type: 'json_object' });
+    // Recognizes vendor-prefixed reasoning model (`openai/gpt-5`)
+    assert.equal(capturedBody?.['max_completion_tokens'], 16384);
+    assert.equal(capturedBody?.['reasoning_effort'], 'medium');
+    assert.deepEqual(JSON.parse(result), { projectTitle: 'پروژه تست مستقیم', features: [] });
+    assert.equal(chunks.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamProjectAnalysisAcrossProviders retries OpenAI compat params on 400 (response_format, token limit, reasoning_effort)', async () => {
+  const originalFetch = globalThis.fetch;
+  const seenBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    seenBodies.push(body);
+    if (body.response_format) {
+      return new Response(
+        JSON.stringify({ error: { message: "Invalid parameter: 'response_format' is not supported" } }),
+        { status: 400, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if ((body.max_tokens as number) > 4096) {
+      return new Response(
+        JSON.stringify({ error: { message: 'max_tokens must be less than or equal to 4096' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"projectTitle":"سازگار 4096"}' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4',
         usedServerFallbackKey: false,
       },
       defaultAiClient: dummyAi,
@@ -52,72 +102,49 @@ test('streamProjectAnalysisAcrossProviders streams OpenAI SSE chunks including f
       schema: { type: 'object' },
       isAborted: () => false,
       onStartThinking: () => {},
-      onThoughtHint: (h) => {
-        if (h) hints.push(h);
-      },
-      onTextChunk: (c) => chunks.push(c),
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
     });
 
-    assert.equal(hints[0], 'بررسی ساختار');
-    assert.equal(chunks.join(''), '{"projectTitle":"دمو","features":[]}');
-    assert.deepEqual(JSON.parse(result), { projectTitle: 'دمو', features: [] });
+    assert.equal(seenBodies.length, 3);
+    assert.deepEqual(seenBodies[0].response_format, { type: 'json_object' });
+    assert.equal(seenBodies[1].response_format, undefined);
+    assert.equal(seenBodies[2].max_tokens, 4096);
+    assert.deepEqual(JSON.parse(result), { projectTitle: 'سازگار 4096' });
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('streamProjectAnalysisAcrossProviders surfaces inline OpenAI SSE errors instead of returning empty', async () => {
+test('streamProjectAnalysisAcrossProviders repairs truncated OpenAI JSON or runs compact recovery pass', async () => {
   const originalFetch = globalThis.fetch;
+  let calls = 0;
   globalThis.fetch = (async () => {
-    return new Response(
-      sseStream(['data: {"error":{"message":"Quota exceeded for model"}}\n\n']),
-      { status: 200, headers: { 'content-type': 'text/event-stream' } }
-    );
-  }) as typeof fetch;
-
-  try {
-    await assert.rejects(
-      () =>
-        streamProjectAnalysisAcrossProviders({
-          execConfig: {
-            provider: 'openai',
-            apiKey: 'sk-test',
-            baseUrl: 'https://api.openai.com/v1',
-            model: 'gpt-4o',
-            usedServerFallbackKey: false,
-          },
-          defaultAiClient: dummyAi,
-          prompt: 'test',
-          systemInstruction: 'test',
-          level: 'low',
-          schema: { type: 'object' },
-          isAborted: () => false,
-          onStartThinking: () => {},
-          onThoughtHint: () => {},
-          onTextChunk: () => {},
+    calls++;
+    if (calls === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: 'متن نامعتبر بدون براکت بسته' },
+            },
+          ],
         }),
-      /Quota exceeded for model/
-    );
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('streamProjectAnalysisAcrossProviders falls back to non-streaming for OpenAI when stream yields empty', async () => {
-  const originalFetch = globalThis.fetch;
-  let callCount = 0;
-  globalThis.fetch = (async (_url, init) => {
-    callCount++;
-    const body = JSON.parse(String(init?.body || '{}'));
-    if (body.stream === true) {
-      return new Response(sseStream(['data: [DONE]\n\n']), {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      });
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
     }
     return new Response(
       JSON.stringify({
-        choices: [{ message: { content: '{"projectTitle":"فالبک OpenAI","features":[]}' } }],
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content:
+                '{"projectTitle":"بازیابی کامل","appSummary":"خلاصه","overviewStoryScript":"داستان","overviewChapters":[],"features":[]}',
+            },
+          },
+        ],
       }),
       { status: 200, headers: { 'content-type': 'application/json' } }
     );
@@ -143,71 +170,69 @@ test('streamProjectAnalysisAcrossProviders falls back to non-streaming for OpenA
       onTextChunk: () => {},
     });
 
-    assert.equal(callCount, 2);
-    assert.deepEqual(JSON.parse(result), { projectTitle: 'فالبک OpenAI', features: [] });
+    assert.equal(calls, 2);
+    assert.equal(JSON.parse(result).projectTitle, 'بازیابی کامل');
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('streamProjectAnalysisAcrossProviders retries OpenAI without response_format when 400 rejects it', async () => {
+test('streamProjectAnalysisAcrossProviders gives clear message when OpenAI exhausts tokens on reasoning', async () => {
   const originalFetch = globalThis.fetch;
-  let seenBodies: Array<Record<string, unknown>> = [];
-  globalThis.fetch = (async (_url, init) => {
-    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-    seenBodies.push(body);
-    if (body.response_format) {
-      return new Response(
-        JSON.stringify({ error: { message: "Invalid parameter: 'response_format' is not supported" } }),
-        { status: 400, headers: { 'content-type': 'application/json' } }
-      );
-    }
+  globalThis.fetch = (async () => {
     return new Response(
-      JSON.stringify({ choices: [{ message: { content: '{"projectTitle":"بدون json_object"}' } }] }),
+      JSON.stringify({
+        choices: [{ finish_reason: 'length', message: { content: '' } }],
+      }),
       { status: 200, headers: { 'content-type': 'application/json' } }
     );
   }) as typeof fetch;
 
   try {
-    const result = await streamProjectAnalysisAcrossProviders({
-      execConfig: {
-        provider: 'openai',
-        apiKey: 'sk-test',
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'o1-preview',
-        usedServerFallbackKey: false,
-      },
-      defaultAiClient: dummyAi,
-      prompt: 'test',
-      systemInstruction: 'test',
-      level: 'low',
-      schema: { type: 'object' },
-      isAborted: () => false,
-      onStartThinking: () => {},
-      onThoughtHint: () => {},
-      onTextChunk: () => {},
-    });
-
-    assert.equal(seenBodies.length, 2);
-    assert.equal((seenBodies[0].response_format as { type?: string }).type, 'json_object');
-    assert.equal(seenBodies[1].response_format, undefined);
-    assert.deepEqual(JSON.parse(result), { projectTitle: 'بدون json_object' });
+    await assert.rejects(
+      () =>
+        streamProjectAnalysisAcrossProviders({
+          execConfig: {
+            provider: 'openai',
+            apiKey: 'sk-test',
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-5',
+            usedServerFallbackKey: false,
+          },
+          defaultAiClient: dummyAi,
+          prompt: 'test',
+          systemInstruction: 'test',
+          level: 'high',
+          schema: { type: 'object' },
+          isAborted: () => false,
+          onStartThinking: () => {},
+          onThoughtHint: () => {},
+          onTextChunk: () => {},
+        }),
+      /سقف توکن خود را صرف استدلال/
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('streamProjectAnalysisAcrossProviders handles Anthropic SSE with prose around JSON and surfaces all errors', async () => {
+test('streamProjectAnalysisAcrossProviders handles Anthropic direct non-streaming JSON with prose fences', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
+  let capturedStreamFlag: unknown;
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as { stream?: unknown };
+    capturedStreamFlag = body.stream;
     return new Response(
-      sseStream([
-        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"بررسی معماری کلود"}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"در ادامه خروجی JSON آمده است:\\n```json\\n{\\"projectTitle\\":\\"کلود\\","}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"\\"features\\":[]}\\n```\\nپایان"}}\n\n',
-        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-      ]),
-      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      JSON.stringify({
+        stop_reason: 'end_turn',
+        content: [
+          {
+            type: 'text',
+            text: 'در ادامه خروجی:\n```json\n{"projectTitle":"کلود مستقیم","features":[]}\n```',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
     );
   }) as typeof fetch;
 
@@ -231,339 +256,54 @@ test('streamProjectAnalysisAcrossProviders handles Anthropic SSE with prose arou
       onTextChunk: () => {},
     });
 
-    assert.deepEqual(JSON.parse(result), { projectTitle: 'کلود', features: [] });
+    assert.equal(capturedStreamFlag, false);
+    assert.deepEqual(JSON.parse(result), { projectTitle: 'کلود مستقیم', features: [] });
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('streamProjectAnalysisAcrossProviders throws Anthropic SSE error even without Anthropic in error message', async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
-    return new Response(
-      sseStream([
-        'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
-      ]),
-      { status: 200, headers: { 'content-type': 'text/event-stream' } }
-    );
-  }) as typeof fetch;
+test('streamProjectAnalysisAcrossProviders calls Gemini 4 interactions with stream=false', async () => {
+  let capturedStreamOption: unknown;
+  const mockGeminiAi = {
+    interactions: {
+      create: async (args: Record<string, unknown>) => {
+        capturedStreamOption = args.stream;
+        return {
+          output_text: '{"projectTitle":"جمینای مستقیم","features":[]}',
+        };
+      },
+    },
+  } as unknown as GoogleGenAI;
 
-  try {
-    await assert.rejects(
-      () =>
-        streamProjectAnalysisAcrossProviders({
-          execConfig: {
-            provider: 'anthropic',
-            apiKey: 'sk-ant-test',
-            baseUrl: 'https://api.anthropic.com/v1',
-            model: 'claude-sonnet-4-20250514',
-            usedServerFallbackKey: false,
-          },
-          defaultAiClient: dummyAi,
-          prompt: 'test',
-          systemInstruction: 'test',
-          level: 'low',
-          schema: { type: 'object' },
-          isAborted: () => false,
-          onStartThinking: () => {},
-          onThoughtHint: () => {},
-          onTextChunk: () => {},
-        }),
-      /Overloaded/
-    );
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  const result = await streamProjectAnalysisAcrossProviders({
+    execConfig: {
+      provider: 'gemini',
+      apiKey: 'AIzaTest',
+      baseUrl: '',
+      model: 'gemini-4-hydrogen',
+      usedServerFallbackKey: true,
+    },
+    defaultAiClient: mockGeminiAi,
+    prompt: 'test',
+    systemInstruction: 'test',
+    level: 'medium',
+    schema: { type: 'object' },
+    isAborted: () => false,
+    onStartThinking: () => {},
+    onThoughtHint: () => {},
+    onTextChunk: () => {},
+  });
+
+  assert.equal(capturedStreamOption, false);
+  assert.deepEqual(JSON.parse(result), { projectTitle: 'جمینای مستقیم', features: [] });
 });
 
-test('streamProjectAnalysisAcrossProviders recovers when OpenAI stream is truncated due to token limit', async () => {
+test('generateFeatureWalkthroughAcrossProviders caps OpenAI reasoning_effort and disables streaming', async () => {
   const originalFetch = globalThis.fetch;
-  let callIndex = 0;
+  let seenBody: Record<string, unknown> | null = null;
   globalThis.fetch = (async (_url, init) => {
-    callIndex++;
-    const body = JSON.parse(String(init?.body || '{}')) as {
-      response_format?: { type?: string };
-      stream?: boolean;
-    };
-    if (body.response_format?.type === 'json_schema') {
-      return new Response(
-        JSON.stringify({ error: { message: 'json_schema is not supported by this endpoint' } }),
-        { status: 400, headers: { 'content-type': 'application/json' } }
-      );
-    }
-    if (body.stream === true) {
-      return new Response(
-        sseStream([
-          'data: {"choices":[{"delta":{"content":"{\\"projectTitle\\":\\"پروژه تست\\",\\"appSummary\\":\\"خلاصه\\","}}]}\n\n',
-          'data: {"choices":[{"delta":{"content":"\\"features\\":[{\\"id\\":\\"a\\",\\"title\\":\\"ف\\"}"},"finish_reason":"length"}]}\n\n',
-        ]),
-        { status: 200, headers: { 'content-type': 'text/event-stream' } }
-      );
-    }
-    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
-  }) as typeof fetch;
-
-  try {
-    const result = await streamProjectAnalysisAcrossProviders({
-      execConfig: {
-        provider: 'openai',
-        apiKey: 'sk-test',
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o',
-        usedServerFallbackKey: false,
-      },
-      defaultAiClient: dummyAi,
-      prompt: 'test',
-      systemInstruction: 'test',
-      level: 'low',
-      schema: {
-        type: 'object',
-        properties: { projectTitle: { type: 'string' }, appSummary: { type: 'string' }, features: { type: 'array' } },
-        required: ['projectTitle', 'appSummary', 'features'],
-      },
-      isAborted: () => false,
-      onStartThinking: () => {},
-      onThoughtHint: () => {},
-      onTextChunk: () => {},
-    });
-
-    assert.equal(callIndex, 1); // Starts directly with json_object on stream and repairs truncated JSON without extra roundtrip!
-    const parsed = JSON.parse(result);
-    assert.equal(parsed.projectTitle, 'پروژه تست');
-    assert.equal(parsed.features.length, 1);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('streamProjectAnalysisAcrossProviders retries non-streaming OpenAI recovery when stream sends completely unparseable text', async () => {
-  const originalFetch = globalThis.fetch;
-  let calls = 0;
-  globalThis.fetch = (async (_url, init) => {
-    calls++;
-    const body = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
-    if (body.stream === true) {
-      return new Response(
-        sseStream([
-          'data: {"choices":[{"delta":{"content":"پاسخ متنی خراب بدون براکت"},"finish_reason":"stop"}]}\n\n',
-        ]),
-        { status: 200, headers: { 'content-type': 'text/event-stream' } }
-      );
-    }
-    return new Response(
-      JSON.stringify({
-        choices: [
-          {
-            finish_reason: 'stop',
-            message: {
-              content: '{"projectTitle":"بازیابی کامل","appSummary":"خلاصه","overviewStoryScript":"داستان","overviewChapters":[],"features":[]}',
-            },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    );
-  }) as typeof fetch;
-
-  try {
-    const result = await streamProjectAnalysisAcrossProviders({
-      execConfig: {
-        provider: 'openai',
-        apiKey: 'sk-test',
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o',
-        usedServerFallbackKey: false,
-      },
-      defaultAiClient: dummyAi,
-      prompt: 'test',
-      systemInstruction: 'test',
-      level: 'low',
-      schema: {
-        type: 'object',
-        properties: { projectTitle: { type: 'string' } },
-        required: ['projectTitle'],
-      },
-      isAborted: () => false,
-      onStartThinking: () => {},
-      onThoughtHint: () => {},
-      onTextChunk: () => {},
-    });
-
-    assert.equal(calls, 2);
-    assert.equal(JSON.parse(result).projectTitle, 'بازیابی کامل');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('streamProjectAnalysisAcrossProviders recovers via non-streaming fallback when OpenAI stream stalls without text', async () => {
-  const originalFetch = globalThis.fetch;
-  let calls = 0;
-  let canceledHungStream = false;
-
-  globalThis.fetch = (async (_url, init) => {
-    calls++;
-    const body = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
-    if (body.stream === true) {
-      // Simulate SSE connection opening with an initial reasoning chunk, then stalling indefinitely
-      const encoder = new TextEncoder();
-      const hungStream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(
-            encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"بررسی اولیه"}}]}\n\n')
-          );
-          // Intentionally keep stream open with no text tokens
-        },
-        cancel() {
-          canceledHungStream = true;
-        },
-      });
-      return new Response(hungStream, {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      });
-    }
-
-    return new Response(
-      JSON.stringify({
-        choices: [
-          {
-            finish_reason: 'stop',
-            message: {
-              content:
-                '{"projectTitle":"بازیابی از توقف استریم","appSummary":"خلاصه","overviewStoryScript":"داستان","overviewChapters":[],"features":[]}',
-            },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    );
-  }) as typeof fetch;
-
-  try {
-    const statusHints: string[] = [];
-    const result = await streamProjectAnalysisAcrossProviders({
-      execConfig: {
-        provider: 'openai',
-        apiKey: 'sk-test',
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o',
-        usedServerFallbackKey: false,
-      },
-      defaultAiClient: dummyAi,
-      prompt: 'test',
-      systemInstruction: 'test',
-      level: 'low',
-      schema: {
-        type: 'object',
-        properties: { projectTitle: { type: 'string' } },
-        required: ['projectTitle'],
-      },
-      isAborted: () => false,
-      onStartThinking: () => {},
-      onThoughtHint: () => {},
-      onTextChunk: () => {},
-      onStatusHint: (hint) => statusHints.push(hint),
-      streamTimeouts: {
-        connectTimeoutMs: 300,
-        firstTextTimeoutMs: 50,
-        idleChunkTimeoutMs: 40,
-        fallbackTimeoutMs: 500,
-      },
-    });
-
-    assert.equal(calls, 2);
-    assert.equal(canceledHungStream, true);
-    assert.equal(JSON.parse(result).projectTitle, 'بازیابی از توقف استریم');
-    assert.ok(
-      statusHints.some((h) => /تأخیر|مستقیم/.test(h)),
-      `Expected stall recovery status hint, got: ${JSON.stringify(statusHints)}`
-    );
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('streamProjectAnalysisAcrossProviders keeps SSE alive past firstTextTimeoutMs while OpenAI thinking chunks stream', async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
-    const encoder = new TextEncoder();
-    const slowThinkingStream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        controller.enqueue(
-          encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"مرحله ۱"}}]}\n\n')
-        );
-        await new Promise((r) => setTimeout(r, 35));
-        controller.enqueue(
-          encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"مرحله ۲"}}]}\n\n')
-        );
-        await new Promise((r) => setTimeout(r, 35));
-        controller.enqueue(
-          encoder.encode(
-            'data: {"choices":[{"delta":{"content":"{\\"projectTitle\\":\\"پاسخ پس از استدلال\\",\\"features\\":[]}"},"finish_reason":"stop"}]}\n\n'
-          )
-        );
-        controller.close();
-      },
-    });
-    return new Response(slowThinkingStream, {
-      status: 200,
-      headers: { 'content-type': 'text/event-stream' },
-    });
-  }) as typeof fetch;
-
-  try {
-    const result = await streamProjectAnalysisAcrossProviders({
-      execConfig: {
-        provider: 'openai',
-        apiKey: 'sk-test',
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-5',
-        usedServerFallbackKey: false,
-      },
-      defaultAiClient: dummyAi,
-      prompt: 'test',
-      systemInstruction: 'test',
-      level: 'low',
-      schema: { type: 'object' },
-      isAborted: () => false,
-      onStartThinking: () => {},
-      onThoughtHint: () => {},
-      onTextChunk: () => {},
-      streamTimeouts: {
-        connectTimeoutMs: 300,
-        firstTextTimeoutMs: 45, // Total thinking elapsed ~70ms > 45ms, saved by hasReceivedThinking!
-        idleChunkTimeoutMs: 120,
-        fallbackTimeoutMs: 300,
-      },
-    });
-
-    assert.equal(JSON.parse(result).projectTitle, 'پاسخ پس از استدلال');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('generateFeatureWalkthroughAcrossProviders streams OpenAI and recovers via non-streaming on stall', async () => {
-  const { generateFeatureWalkthroughAcrossProviders } = await import('./serverProviders.ts');
-  const originalFetch = globalThis.fetch;
-  let calls = 0;
-
-  globalThis.fetch = (async (_url, init) => {
-    calls++;
-    const body = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
-    if (body.stream === true) {
-      const hungStream = new ReadableStream<Uint8Array>({
-        start() {
-          // Hang silently without any bytes
-        },
-      });
-      return new Response(hungStream, {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      });
-    }
-
+    seenBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
     return new Response(
       JSON.stringify({
         choices: [
@@ -581,43 +321,75 @@ test('generateFeatureWalkthroughAcrossProviders streams OpenAI and recovers via 
   }) as typeof fetch;
 
   try {
-    const hints: string[] = [];
     const result = await generateFeatureWalkthroughAcrossProviders({
       execConfig: {
         provider: 'openai',
         apiKey: 'sk-test',
         baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o',
+        model: 'gpt-5',
         usedServerFallbackKey: false,
       },
       defaultAiClient: dummyAi,
       prompt: 'test feature',
       systemInstruction: 'test',
-      level: 'low',
+      level: 'medium',
       schema: { type: 'object' },
-      onStatusHint: (h) => hints.push(h),
-      streamTimeouts: {
-        connectTimeoutMs: 250,
-        firstTextTimeoutMs: 40,
-        idleChunkTimeoutMs: 40,
-        fallbackTimeoutMs: 300,
-      },
     });
 
-    assert.equal(calls, 2);
+    assert.equal(seenBody?.['stream'], false);
+    assert.equal(seenBody?.['reasoning_effort'], 'low');
     assert.equal(JSON.parse(result).featureId, 'auth');
-    assert.ok(hints.some((h) => /تأخیر|مستقیم/.test(h)));
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('formatProviderRuntimeError returns HTTP 504 on timeout errors instead of 500', async () => {
-  const { formatProviderRuntimeError } = await import('./serverProviders.ts');
-  const err = new Error('اتصال به سرور OpenAI بیش از حد طول کشید (95 ثانیه).');
+test('formatProviderRuntimeError returns HTTP 504 on timeout errors instead of 500', () => {
+  const err = new Error('اتصال به سرور OpenAI بیش از حد طول کشید (180 ثانیه).');
   const formatted = formatProviderRuntimeError('openai', err, 'sk-test');
   assert.equal(formatted.status, 504);
   assert.match(formatted.message, /OpenAI/);
 });
 
+test('streamProjectAnalysisAcrossProviders fails over from gemini-4-hydrogen 503 to gemini-3.5-flash-lite cleanly', async () => {
+  const calledModels: string[] = [];
+  const statusHints: string[] = [];
+  const mockGeminiAi = {
+    interactions: {
+      create: async (args: Record<string, unknown>) => {
+        const m = String(args.model);
+        calledModels.push(m);
+        if (m === 'gemini-4-hydrogen') {
+          throw new Error('503 UNAVAILABLE: This model is currently experiencing high demand.');
+        }
+        return {
+          output_text: '{"projectTitle":"پاسخ جایگزین جمینای","features":[]}',
+        };
+      },
+    },
+  } as unknown as GoogleGenAI;
 
+  const result = await streamProjectAnalysisAcrossProviders({
+    execConfig: {
+      provider: 'gemini',
+      apiKey: 'AIzaTest',
+      baseUrl: '',
+      model: 'gemini-4-hydrogen',
+      usedServerFallbackKey: true,
+    },
+    defaultAiClient: mockGeminiAi,
+    prompt: 'test',
+    systemInstruction: 'test',
+    level: 'medium',
+    schema: { type: 'object' },
+    isAborted: () => false,
+    onStartThinking: () => {},
+    onThoughtHint: () => {},
+    onTextChunk: () => {},
+    onStatusHint: (h) => statusHints.push(h),
+  });
+
+  assert.deepEqual(calledModels, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.equal(JSON.parse(result).projectTitle, 'پاسخ جایگزین جمینای');
+  assert.ok(statusHints.some((h) => h.includes('gemini-3.5-flash-lite')));
+});

@@ -280,7 +280,8 @@ export function resolveSourceFileContent(
 export function collectFeatureSourceContext(
   subgraphNodes: GraphNode[],
   feature: ProjectFeature,
-  sourceFiles: Map<string, string>
+  sourceFiles: Map<string, string>,
+  limits?: { maxFiles?: number; maxTotalChars?: number }
 ): Record<string, string> {
   const candidates: Array<{ filePath: string; maxLines: number }> = [];
   const seenCandidates = new Set<string>();
@@ -293,20 +294,20 @@ export function collectFeatureSourceContext(
     candidates.push({ filePath: norm, maxLines });
   };
 
-  pushCandidate(feature.entryFile, 220);
+  pushCandidate(feature.entryFile, 160);
   for (const f of feature.involvedFiles) {
-    pushCandidate(f, 150);
+    pushCandidate(f, 110);
   }
   for (const node of subgraphNodes) {
     if (node.source_file && !node.source_file.endsWith('package.json')) {
-      pushCandidate(node.source_file, 100);
+      pushCandidate(node.source_file, 85);
     }
   }
 
   const result: Record<string, string> = {};
   let totalChars = 0;
-  const MAX_FILES = 6;
-  const MAX_TOTAL_CHARS = 24_000;
+  const MAX_FILES = limits?.maxFiles ?? 6;
+  const MAX_TOTAL_CHARS = limits?.maxTotalChars ?? 24_000;
 
   for (const { filePath, maxLines } of candidates) {
     if (Object.keys(result).length >= MAX_FILES || totalChars >= MAX_TOTAL_CHARS) break;

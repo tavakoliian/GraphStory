@@ -447,21 +447,40 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                           {formatBytes(aiProgress.streamedChars)}
                         </strong>
                       </span>
+                    ) : (aiProgress.thinkingCount ?? 0) > 0 ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                        <span>بسته‌های پیگیری اتصال:</span>
+                        <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                          {aiProgress.thinkingCount} پالس
+                        </strong>
+                      </span>
                     ) : (
                       <span>
-                        وضعیت استریم:{' '}
+                        وضعیت اتصال:{' '}
                         <strong className="font-medium text-slate-800 dark:text-slate-200">
                           {aiProgress.phase === 'thinking'
-                            ? 'در حال استدلال مدل'
-                            : 'در حال اتصال به مدل'}
+                            ? 'در حال تحلیل مستقیم توسط مدل'
+                            : 'در حال ارسال به سرویس هوش مصنوعی'}
                         </strong>
                       </span>
                     )}
                     <span aria-hidden="true">·</span>
                     <span>
                       سرعت دریافت:{' '}
-                      <strong dir="ltr" className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                        {formatTransferSpeed(uploadProgress.downloadSpeedBps)}
+                      <strong
+                        dir={uploadProgress.downloadSpeedBps > 0 ? 'ltr' : 'rtl'}
+                        className={
+                          uploadProgress.downloadSpeedBps > 0
+                            ? 'font-mono tabular-nums text-slate-800 dark:text-slate-200'
+                            : 'font-medium text-slate-800 dark:text-slate-200'
+                        }
+                      >
+                        {uploadProgress.downloadSpeedBps > 0
+                          ? formatTransferSpeed(uploadProgress.downloadSpeedBps)
+                          : aiProgress.phase === 'thinking'
+                            ? 'منتظر پاسخ نهایی مدل...'
+                            : 'در حال برقراری...'}
                       </strong>
                     </span>
                     {typeof aiProgress.elapsedSeconds === 'number' && aiProgress.elapsedSeconds > 0 && (

@@ -6,6 +6,7 @@ import {
   Volume2,
   ArrowDownLeft,
   CheckCircle2,
+  Circle,
   FolderCheck,
   RotateCcw,
 } from 'lucide-react';
@@ -20,6 +21,14 @@ import { extractFeatureSubgraph } from '../utils/graphifyParser';
 import { collectFeatureSourceContext } from '../utils/projectFolderReader';
 import type { AiProviderConfig } from '../utils/aiProviderSettings';
 import type { ReasoningLevel } from '../utils/reasoningPlans';
+import {
+  INITIAL_FEATURE_PROGRESS,
+  formatBytes,
+  formatEta,
+  formatTransferSpeed,
+  getFeatureAnalysisStageLabel,
+  type FeatureAnalysisProgressState,
+} from '../utils/uploadProgress';
 import { AnimatedFlowGraph } from './AnimatedFlowGraph';
 import { SynchronizedCodePanel } from './SynchronizedCodePanel';
 
@@ -56,13 +65,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   const [loadingFeatureId, setLoadingFeatureId] = useState<string | null>(null);
   const [featureError, setFeatureError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [featureProgress, setFeatureProgress] = useState<{
-    phase: string;
-    elapsedSeconds: number;
-    statusHint?: string;
-    discoveredStepsCount: number;
-    streamedChars: number;
-  } | null>(null);
+  const [featureProgress, setFeatureProgress] = useState<FeatureAnalysisProgressState | null>(null);
 
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [activeLineNumber, setActiveLineNumber] = useState<number | null>(null);
@@ -167,11 +170,16 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
       setFeatureError(null);
       setAudioError(null);
       setLoadingFeatureId(activeFeature.id);
+      const activeProviderLabel =
+        providerConfig.provider === 'openai'
+          ? 'OpenAI'
+          : providerConfig.provider === 'anthropic'
+            ? 'Anthropic'
+            : 'Gemini';
       setFeatureProgress({
-        phase: 'connecting',
-        elapsedSeconds: 0,
-        discoveredStepsCount: 0,
-        streamedChars: 0,
+        ...INITIAL_FEATURE_PROGRESS,
+        providerLabel: activeProviderLabel,
+        model: providerConfig.model,
       });
 
       try {
@@ -183,7 +191,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         const sourceContext = collectFeatureSourceContext(
           subgraphNodes,
           activeFeature,
-          bundle.sourceFiles
+          bundle.sourceFiles,
+          { maxFiles: 5, maxTotalChars: 15_000 }
         );
 
         const res = await fetch('/api/analyze-feature', {
@@ -218,13 +227,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             if (!trimmed) return;
             let evt: {
               type?: string;
-              progress?: {
-                phase: string;
-                elapsedSeconds: number;
-                statusHint?: string;
-                discoveredStepsCount: number;
-                streamedChars: number;
-              };
+              progress?: Partial<FeatureAnalysisProgressState>;
               data?: FeatureWalkthrough;
               error?: string;
             };
@@ -234,7 +237,13 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
               return;
             }
             if (evt.type === 'progress' && evt.progress && !cancelled) {
-              setFeatureProgress(evt.progress);
+              setFeatureProgress((prev) => ({
+                ...(prev ?? INITIAL_FEATURE_PROGRESS),
+                ...evt.progress,
+                discoveredStepTitles: Array.isArray(evt.progress?.discoveredStepTitles)
+                  ? evt.progress.discoveredStepTitles
+                  : prev?.discoveredStepTitles ?? [],
+              }));
             } else if (evt.type === 'result' && evt.data) {
               resolvedWalkthrough = evt.data;
             } else if (evt.type === 'error') {
@@ -558,35 +567,228 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             برای مشاهده انیمیشن مسیر درخواست و توضیح خط‌به‌خط کد، یک قابلیت را از فهرست انتخاب کنید.
           </div>
         ) : loadingFeatureId === activeFeature.id ? (
-          <div className="flex-1 flex flex-col items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center space-y-4">
-            <Loader2 className="w-8 h-8 text-sky-600 dark:text-sky-400 animate-spin" />
-            <div className="space-y-1.5 max-w-md">
-              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                در حال ردیابی مسیر کد برای «{activeFeature.title}»
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {featureProgress?.statusHint ||
-                  (featureProgress?.discoveredStepsCount
-                    ? `در حال نگارش گام ${featureProgress.discoveredStepsCount} و توضیحات خط‌به‌خط...`
-                    : featureProgress?.phase === 'thinking'
-                      ? 'مدل در حال بررسی مسیر اجرا و چرایی هر گام است...'
-                      : 'استخراج زیرگراف Graphify، خواندن خطوط واقعی کد و آماده‌سازی روایت گام‌به‌گام...')}
-              </p>
-              {featureProgress && (
-                <div className="pt-1 flex items-center justify-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  <span>{featureProgress.elapsedSeconds} ثانیه گذشته</span>
-                  {featureProgress.discoveredStepsCount > 0 && (
-                    <>
+          (() => {
+            const prog = featureProgress ?? {
+              ...INITIAL_FEATURE_PROGRESS,
+              providerLabel:
+                providerConfig.provider === 'openai'
+                  ? 'OpenAI'
+                  : providerConfig.provider === 'anthropic'
+                    ? 'Anthropic'
+                    : 'Gemini',
+              model: providerConfig.model,
+            };
+            const providerDisplay = prog.providerLabel || 'مدل هوش مصنوعی';
+            const milestones = [
+              {
+                id: 'connect',
+                label: `ارسال سورس‌کد به ${providerDisplay}`,
+                done: prog.phase !== 'connecting',
+                active: prog.phase === 'connecting',
+              },
+              {
+                id: 'think',
+                label: `تحلیل مستقیم و ردیابی مسیر توسط ${providerDisplay}`,
+                done: prog.phase === 'generating' || prog.phase === 'done' || prog.percent >= 100,
+                active: prog.phase === 'thinking',
+              },
+              {
+                id: 'steps',
+                label:
+                  prog.discoveredStepsCount > 0
+                    ? `دریافت کدها و توضیحات (${prog.discoveredStepsCount} گام)`
+                    : 'دریافت خروجی JSON و توضیحات خط‌به‌خط',
+                done: prog.phase === 'done' || prog.percent >= 100,
+                active: prog.phase === 'generating' && prog.percent < 100,
+              },
+              {
+                id: 'audio',
+                label: 'آماده‌سازی نمایش و همگام‌سازی گام‌ها',
+                done: prog.phase === 'done' || prog.percent >= 100,
+                active: false,
+              },
+            ];
+
+            return (
+              <div className="flex-1 flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-10">
+                <section
+                  aria-label="وضعیت زنده دریافت تحلیل قابلیت"
+                  data-testid="feature-streaming-panel"
+                  className="w-full max-w-2xl text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-5 sm:p-6 space-y-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                          <span>ارتباط مستقیم با {providerDisplay} فعال است</span>
+                        </span>
+                        {prog.model && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <code dir="ltr" className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                              {prog.model}
+                            </code>
+                          </>
+                        )}
+                      </div>
+                      <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        ردیابی مسیر کد برای «{activeFeature.title}»
+                      </p>
+                      <p
+                        data-testid="feature-stage-label"
+                        className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed"
+                      >
+                        {getFeatureAnalysisStageLabel(prog)}
+                      </p>
+                    </div>
+                    <span
+                      data-testid="feature-progress-percent"
+                      className="text-base font-bold font-mono tabular-nums text-sky-700 dark:text-sky-400 shrink-0"
+                      dir="ltr"
+                    >
+                      {prog.percent}%
+                    </span>
+                  </div>
+
+                  <div
+                    role="progressbar"
+                    aria-label="درصد پیشرفت تحلیل قابلیت"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={prog.percent}
+                    className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+                  >
+                    <div
+                      className="w-full h-full rounded-full bg-emerald-600 dark:bg-emerald-500 origin-right transition-transform duration-200 ease-out"
+                      style={{ transform: `scaleX(${Math.max(0.05, prog.percent / 100)})` }}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs pt-1">
+                    {milestones.map((m) => (
+                      <div
+                        key={m.id}
+                        className="flex items-center gap-2 text-slate-700 dark:text-slate-300"
+                      >
+                        {m.done ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        ) : m.active ? (
+                          <Loader2 className="w-4 h-4 text-sky-600 dark:text-sky-400 animate-spin shrink-0" />
+                        ) : (
+                          <Circle className="w-4 h-4 text-slate-300 dark:text-slate-700 shrink-0" />
+                        )}
+                        <span
+                          className={
+                            m.done || m.active
+                              ? 'font-medium'
+                              : 'text-slate-400 dark:text-slate-500'
+                          }
+                        >
+                          {m.label}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div
+                    data-testid="feature-telemetry-bar"
+                    className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400"
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      {prog.streamedChars > 0 ? (
+                        <span>
+                          داده دریافتی:{' '}
+                          <strong
+                            data-testid="feature-received-bytes"
+                            dir="ltr"
+                            className="font-mono tabular-nums text-slate-800 dark:text-slate-200"
+                          >
+                            {formatBytes(prog.streamedChars)}
+                          </strong>
+                        </span>
+                      ) : prog.thinkingCount > 0 ? (
+                        <span>
+                          بسته‌های پیگیری اتصال:{' '}
+                          <strong
+                            data-testid="feature-thinking-count"
+                            className="font-mono tabular-nums text-slate-800 dark:text-slate-200"
+                          >
+                            {prog.thinkingCount} پالس
+                          </strong>
+                        </span>
+                      ) : (
+                        <span>
+                          وضعیت اتصال:{' '}
+                          <strong className="font-medium text-slate-800 dark:text-slate-200">
+                            {`در حال ارسال به ${providerDisplay}`}
+                          </strong>
+                        </span>
+                      )}
+
                       <span aria-hidden="true">·</span>
-                      <span className="text-sky-700 dark:text-sky-400 font-medium">
-                        {featureProgress.discoveredStepsCount} گام استخراج شده
+
+                      <span>
+                        سرعت دریافت:{' '}
+                        <strong
+                          data-testid="feature-receive-speed"
+                          dir={prog.receiveSpeedBps > 0 ? 'ltr' : 'rtl'}
+                          className={
+                            prog.receiveSpeedBps > 0
+                              ? 'font-mono tabular-nums text-slate-800 dark:text-slate-200'
+                              : 'font-medium text-slate-800 dark:text-slate-200'
+                          }
+                        >
+                          {prog.receiveSpeedBps > 0
+                            ? formatTransferSpeed(prog.receiveSpeedBps)
+                            : prog.phase === 'thinking'
+                              ? 'منتظر پاسخ نهایی مدل...'
+                              : 'در حال برقراری...'}
+                        </strong>
                       </span>
-                    </>
+
+                      {prog.elapsedSeconds > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            زمان سپری‌شده:{' '}
+                            <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                              {prog.elapsedSeconds >= 60
+                                ? formatEta(prog.elapsedSeconds)
+                                : `${prog.elapsedSeconds} ثانیه`}
+                            </strong>
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {prog.thoughtHint && (
+                      <span
+                        data-testid="feature-thought-hint"
+                        className="truncate max-w-xs text-slate-600 dark:text-slate-300"
+                      >
+                        {prog.thoughtHint}
+                      </span>
+                    )}
+                  </div>
+
+                  {prog.discoveredStepTitles.length > 0 && (
+                    <div
+                      data-testid="feature-discovered-steps"
+                      className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-1"
+                    >
+                      <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                        گام‌های استخراج‌شده تا این لحظه:
+                      </p>
+                      <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+                        {prog.discoveredStepTitles.join(' · ')}
+                      </p>
+                    </div>
                   )}
-                </div>
-              )}
-            </div>
-          </div>
+                </section>
+              </div>
+            );
+          })()
         ) : featureError ? (
           <div className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 rounded-xl p-5 flex items-start justify-between gap-4 text-sm text-red-900 dark:text-red-200">
             <div className="flex items-start gap-3">

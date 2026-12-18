@@ -7,6 +7,7 @@ export interface AiStreamProgressSnapshot {
   percent: number;
   streamedChars: number;
   elapsedSeconds?: number;
+  thinkingCount?: number;
   statusHint?: string;
   projectTitle?: string;
   hasTitle: boolean;
@@ -115,6 +116,7 @@ export function extractStreamedAnalysisProgress(
     percent,
     streamedChars: partialJson.length,
     elapsedSeconds: Math.max(0, Math.floor(elapsedSeconds)),
+    thinkingCount: Math.max(0, Math.floor(thinkingEventsCount)),
     ...(statusHint ? { statusHint } : {}),
     projectTitle,
     hasTitle,
@@ -125,6 +127,103 @@ export function extractStreamedAnalysisProgress(
     discoveredFeaturesCount: discoveredFeatureTitles.length,
     discoveredFeatureTitles,
     thoughtHint,
+  };
+}
+
+export interface FeatureStreamProgressSnapshot {
+  phase: AiStreamPhase;
+  percent: number;
+  streamedChars: number;
+  elapsedSeconds: number;
+  thinkingCount: number;
+  receiveSpeedBps: number;
+  providerLabel?: string;
+  model?: string;
+  statusHint?: string;
+  thoughtHint?: string;
+  hasSummary: boolean;
+  hasAudioScript: boolean;
+  hasSteps: boolean;
+  discoveredStepsCount: number;
+  discoveredStepTitles: string[];
+}
+
+export function extractStreamedFeatureProgress(params: {
+  partialJson: string;
+  phase: AiStreamPhase;
+  thinkingCount?: number;
+  thoughtHint?: string;
+  elapsedSeconds?: number;
+  receiveSpeedBps?: number;
+  providerLabel?: string;
+  model?: string;
+  statusHint?: string;
+}): FeatureStreamProgressSnapshot {
+  const {
+    partialJson,
+    phase,
+    thinkingCount = 0,
+    thoughtHint,
+    elapsedSeconds = 0,
+    receiveSpeedBps = 0,
+    providerLabel,
+    model,
+    statusHint,
+  } = params;
+
+  const hasSummary = /"(?:featureTitle|entryPointSummary)"\s*:/.test(partialJson);
+  const hasAudioScript = /"fullAudioScript"\s*:/.test(partialJson);
+  const hasSteps = /"steps"\s*:/.test(partialJson);
+
+  const stepsSlice = sliceJsonArrayContentAfterKey(partialJson, "steps");
+  const discoveredStepTitles: string[] = [];
+  if (stepsSlice) {
+    const titleRegex = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = titleRegex.exec(stepsSlice)) !== null) {
+      const cleaned = unescapeJsonString(m[1]).trim();
+      if (cleaned) discoveredStepTitles.push(cleaned);
+    }
+  }
+
+  let discoveredStepsCount = discoveredStepTitles.length;
+  if (stepsSlice) {
+    const stepIdxMatches = stepsSlice.match(/"stepIndex"\s*:/g);
+    if (stepIdxMatches && stepIdxMatches.length > discoveredStepsCount) {
+      discoveredStepsCount = stepIdxMatches.length;
+    }
+  }
+
+  const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
+  let percent = Math.min(14, 5 + Math.floor(safeElapsed / 2));
+  if (phase === "thinking") {
+    percent = Math.min(40, Math.round(15 + 25 * (1 - Math.exp(-thinkingCount / 6))));
+  } else if (phase === "generating") {
+    let score = 36;
+    if (hasSummary) score += 8;
+    if (hasAudioScript) score += 10;
+    if (hasSteps) score += 6;
+    score += Math.min(26, discoveredStepsCount * 4);
+    score += Math.min(10, Math.floor(partialJson.length / 450));
+    percent = Math.min(97, Math.max(36, score));
+  }
+
+  return {
+    phase,
+    percent,
+    streamedChars: partialJson.length,
+    elapsedSeconds: safeElapsed,
+    thinkingCount,
+    receiveSpeedBps: Math.max(0, Math.round(receiveSpeedBps)),
+    ...(providerLabel ? { providerLabel } : {}),
+    ...(model ? { model } : {}),
+    ...(statusHint ? { statusHint } : {}),
+    ...(thoughtHint ? { thoughtHint } : {}),
+    hasSummary,
+    hasAudioScript,
+    hasSteps,
+    discoveredStepsCount,
+    discoveredStepTitles,
   };
 }
 

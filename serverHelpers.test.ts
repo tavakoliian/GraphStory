@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   extractFriendlyGeminiError,
   extractStreamedAnalysisProgress,
+  extractStreamedFeatureProgress,
   sanitizeApiKey,
   sanitizeDigestForAI,
   sanitizeFeaturePayload,
@@ -473,6 +474,67 @@ test('normalizeFeatureWalkthroughResult sorts steps into entry -> execution -> c
     [20, 22]
   );
 });
+
+test('extractStreamedFeatureProgress tracks provider, speed, thinkingCount, percent, and discovered step titles', () => {
+  const connecting = extractStreamedFeatureProgress({
+    partialJson: '',
+    phase: 'connecting',
+    elapsedSeconds: 4,
+    providerLabel: 'OpenAI',
+    model: 'gpt-5',
+    statusHint: 'در حال اتصال...',
+  });
+  assert.equal(connecting.phase, 'connecting');
+  assert.equal(connecting.providerLabel, 'OpenAI');
+  assert.equal(connecting.model, 'gpt-5');
+  assert.equal(connecting.receiveSpeedBps, 0);
+  assert.ok(connecting.percent >= 5 && connecting.percent <= 14);
+
+  const thinking = extractStreamedFeatureProgress({
+    partialJson: '',
+    phase: 'thinking',
+    thinkingCount: 5,
+    thoughtHint: 'ردیابی مسیر ورود درس',
+    elapsedSeconds: 12,
+    providerLabel: 'OpenAI',
+    model: 'gpt-5',
+  });
+  assert.equal(thinking.phase, 'thinking');
+  assert.equal(thinking.thinkingCount, 5);
+  assert.equal(thinking.thoughtHint, 'ردیابی مسیر ورود درس');
+  assert.ok(thinking.percent >= 15 && thinking.percent <= 40);
+
+  const partial = `{
+    "featureId": "lesson-progress",
+    "featureTitle": "یادگیری درس‌ها و پیگیری پیشرفت",
+    "entryPointSummary": "درخواست ثبت پیشرفت ارسال می‌شود",
+    "fullAudioScript": "در این قابلیت کاربر...",
+    "steps": [
+      { "stepIndex": 1, "title": "دریافت درخواست درس در کنترلر", "nodeId": "n1" },
+      { "stepIndex": 2, "title": "بررسی دسترسی و ذخیره پیشرفت"`;
+
+  const generating = extractStreamedFeatureProgress({
+    partialJson: partial,
+    phase: 'generating',
+    thinkingCount: 5,
+    elapsedSeconds: 18,
+    receiveSpeedBps: 1450.6,
+    providerLabel: 'OpenAI',
+    model: 'gpt-5',
+  });
+  assert.equal(generating.hasSummary, true);
+  assert.equal(generating.hasAudioScript, true);
+  assert.equal(generating.hasSteps, true);
+  assert.equal(generating.discoveredStepsCount, 2);
+  assert.deepEqual(generating.discoveredStepTitles, [
+    'دریافت درخواست درس در کنترلر',
+    'بررسی دسترسی و ذخیره پیشرفت',
+  ]);
+  assert.equal(generating.receiveSpeedBps, 1451);
+  assert.equal(generating.streamedChars, partial.length);
+  assert.ok(generating.percent >= 60 && generating.percent <= 97);
+});
+
 
 
 

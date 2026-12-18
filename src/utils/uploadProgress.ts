@@ -13,6 +13,7 @@ export interface AiAnalysisProgressState {
   percent: number;
   streamedChars: number;
   elapsedSeconds?: number;
+  thinkingCount?: number;
   statusHint?: string;
   projectTitle?: string;
   hasTitle: boolean;
@@ -23,6 +24,24 @@ export interface AiAnalysisProgressState {
   discoveredFeaturesCount: number;
   discoveredFeatureTitles: string[];
   thoughtHint?: string;
+}
+
+export interface FeatureAnalysisProgressState {
+  phase: AiStreamPhase;
+  percent: number;
+  streamedChars: number;
+  elapsedSeconds: number;
+  thinkingCount: number;
+  receiveSpeedBps: number;
+  providerLabel?: string;
+  model?: string;
+  statusHint?: string;
+  thoughtHint?: string;
+  hasSummary: boolean;
+  hasAudioScript: boolean;
+  hasSteps: boolean;
+  discoveredStepsCount: number;
+  discoveredStepTitles: string[];
 }
 
 export interface UploadProgressState {
@@ -68,6 +87,20 @@ export const INITIAL_AI_PROGRESS: AiAnalysisProgressState = {
   hasFeatures: false,
   discoveredFeaturesCount: 0,
   discoveredFeatureTitles: [],
+};
+
+export const INITIAL_FEATURE_PROGRESS: FeatureAnalysisProgressState = {
+  phase: 'connecting',
+  percent: 5,
+  streamedChars: 0,
+  elapsedSeconds: 0,
+  thinkingCount: 0,
+  receiveSpeedBps: 0,
+  hasSummary: false,
+  hasAudioScript: false,
+  hasSteps: false,
+  discoveredStepsCount: 0,
+  discoveredStepTitles: [],
 };
 
 export function calculateTransferSpeedBps(bytesTransferred: number, elapsedMs: number): number {
@@ -156,21 +189,41 @@ export function getAiAnalysisStageLabel(ai: AiAnalysisProgressState): string {
     return 'تحلیل معماری با هوش مصنوعی تکمیل شد';
   }
   if (ai.phase === 'connecting') {
-    return ai.statusHint || 'در حال برقراری اتصال با سرور هوش مصنوعی...';
+    return ai.statusHint || 'در حال برقراری اتصال با سرویس هوش مصنوعی...';
   }
   if (ai.phase === 'thinking') {
-    return ai.statusHint || 'مدل متصل شد و در حال تحلیل معماری و آماده‌سازی خروجی است...';
+    return ai.statusHint || 'مدل در حال تحلیل معماری و آماده‌سازی خروجی JSON است...';
   }
   if (ai.hasFeatures) {
     return ai.discoveredFeaturesCount > 0
-      ? `در حال استخراج قابلیت‌های کلیدی (${ai.discoveredFeaturesCount} قابلیت شناسایی شد)...`
-      : 'در حال استخراج فهرست قابلیت‌های پروژه...';
+      ? `دریافت قابلیت‌های کلیدی کامل شد (${ai.discoveredFeaturesCount} قابلیت شناسایی شد)...`
+      : 'در حال پردازش فهرست قابلیت‌های پروژه...';
   }
   if (ai.hasStory || ai.hasChapters) {
-    return 'در حال نگارش داستان صوتی فارسی و فصل‌های معماری...';
+    return 'در حال پردازش داستان صوتی فارسی و فصل‌های معماری...';
   }
   if (ai.hasTitle || ai.hasSummary) {
     return 'در حال تدوین خلاصه معماری پروژه...';
   }
-  return 'در حال دریافت خروجی استریم‌شده از هوش مصنوعی...';
+  return 'در حال دریافت پاسخ کامل از هوش مصنوعی...';
+}
+
+export function getFeatureAnalysisStageLabel(progress: FeatureAnalysisProgressState): string {
+  const provider = progress.providerLabel || 'مدل هوش مصنوعی';
+  if (progress.phase === 'done' || progress.percent >= 100) {
+    return `تحلیل مسیر کد و توضیحات خط‌به‌خط از ${provider} تکمیل شد`;
+  }
+  if (progress.phase === 'connecting') {
+    return progress.statusHint || `در حال ارسال مستقیم سورس‌کد به ${provider}...`;
+  }
+  if (progress.phase === 'thinking') {
+    return (
+      progress.statusHint ||
+      `${provider} در حال بررسی جریان اجرا و تولید پاسخ مستقیم است...`
+    );
+  }
+  if (progress.hasSteps && progress.discoveredStepsCount > 0) {
+    return `پاسخ ${provider} دریافت شد (${progress.discoveredStepsCount} گام آماده نمایش)...`;
+  }
+  return progress.statusHint || `پاسخ از ${provider} دریافت شد؛ در حال آماده‌سازی...`;
 }
