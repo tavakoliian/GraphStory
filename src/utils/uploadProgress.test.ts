@@ -37,7 +37,7 @@ test('computeReadingProgress and getAiAnalysisStageLabel reflect stage milestone
   assert.match(getAiAnalysisStageLabel(INITIAL_AI_PROGRESS), /اتصال/);
   assert.match(
     getAiAnalysisStageLabel({ ...INITIAL_AI_PROGRESS, phase: 'thinking' }),
-    /استدلال/
+    /تحلیل معماری/
   );
   assert.match(
     getAiAnalysisStageLabel({

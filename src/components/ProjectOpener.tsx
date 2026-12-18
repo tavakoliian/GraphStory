@@ -500,7 +500,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                         <strong className="font-medium text-slate-800 dark:text-slate-200">
                           {aiProgress.phase === 'thinking'
                             ? 'در حال استدلال مدل'
-                            : 'آماده‌سازی پاسخ'}
+                            : 'در حال اتصال به مدل'}
                         </strong>
                       </span>
                     )}
@@ -511,6 +511,19 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                         {formatTransferSpeed(uploadProgress.downloadSpeedBps)}
                       </strong>
                     </span>
+                    {typeof aiProgress.elapsedSeconds === 'number' && aiProgress.elapsedSeconds > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          زمان سپری‌شده:{' '}
+                          <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                            {aiProgress.elapsedSeconds >= 60
+                              ? formatEta(aiProgress.elapsedSeconds)
+                              : `${aiProgress.elapsedSeconds} ثانیه`}
+                          </strong>
+                        </span>
+                      </>
+                    )}
                   </div>
                   {aiProgress.thoughtHint && (
                     <span className="truncate max-w-xs text-slate-600 dark:text-slate-300">

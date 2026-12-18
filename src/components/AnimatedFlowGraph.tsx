@@ -1,6 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { ZoomIn, ZoomOut, Maximize2, ArrowRight } from 'lucide-react';
-import type { FeatureWalkthrough, GraphNode, WalkthroughPhase } from '../types/graphify';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ZoomIn, ZoomOut, Maximize2, ArrowLeft, Layers } from 'lucide-react';
+import type { FeatureWalkthrough, WalkthroughPhase } from '../types/graphify';
+import {
+  computeWalkthroughFlowLayout,
+  makeStepConnectorPath,
+  type PositionedFlowNode,
+} from '../utils/flowGraphLayout';
 
 interface AnimatedFlowGraphProps {
   walkthrough: FeatureWalkthrough;
@@ -8,17 +13,6 @@ interface AnimatedFlowGraphProps {
   isPlaying: boolean;
   isDark: boolean;
   onSelectStep: (stepIndex: number) => void;
-}
-
-interface PositionedNode {
-  id: string;
-  label: string;
-  sourceFile?: string;
-  x: number;
-  y: number;
-  stepIndex: number | null;
-  phase: WalkthroughPhase | null;
-  isContext: boolean;
 }
 
 const PHASE_LABEL: Record<WalkthroughPhase, string> = {
@@ -36,8 +30,15 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
 }) => {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const dragStateRef = useRef<{ dragging: boolean; startX: number; startY: number; origX: number; origY: number }>({
+  const [showContext, setShowContext] = useState(true);
+  const [hoveredRenderId, setHoveredRenderId] = useState<string | null>(null);
+  const dragStateRef = useRef<{
+    dragging: boolean;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  }>({
     dragging: false,
     startX: 0,
     startY: 0,
@@ -45,148 +46,29 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
     origY: 0,
   });
 
-  const { nodes, edges, spineEdges, width, height } = useMemo(() => {
-    const steps = walkthrough.steps;
-    const nodeById = new Map<string, GraphNode>(
-      walkthrough.subgraphNodes.map((n) => [n.id, n])
-    );
+  // Reset pan & zoom cleanly when switching between features
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setHoveredRenderId(null);
+  }, [walkthrough.featureId]);
 
-    const positioned = new Map<string, PositionedNode>();
-    const totalSteps = Math.max(steps.length, 1);
+  const layout = useMemo(
+    () => computeWalkthroughFlowLayout(walkthrough, { showContextNodes: showContext }),
+    [walkthrough, showContext]
+  );
 
-    const canvasW = Math.max(880, totalSteps * 210 + 120);
-    const canvasH = 520;
-    const centerY = canvasH / 2;
+  const nodeMap = useMemo(
+    () => new Map<string, PositionedFlowNode>(layout.nodes.map((n) => [n.renderId, n])),
+    [layout.nodes]
+  );
 
-    // Position primary walkthrough steps cleanly from left to right with gentle vertical wave
-    steps.forEach((step, idx) => {
-      const existing = positioned.get(step.nodeId);
-      if (existing) return;
-
-      const x = 130 + idx * 200;
-      const yOffset = idx % 2 === 0 ? -24 : 36;
-      const gNode = nodeById.get(step.nodeId);
-
-      positioned.set(step.nodeId, {
-        id: step.nodeId,
-        label: step.symbolName || gNode?.label || step.title,
-        sourceFile: step.filePath || gNode?.source_file,
-        x,
-        y: centerY + yOffset,
-        stepIndex: idx,
-        phase: step.phase,
-        isContext: false,
-      });
-    });
-
-    // Place up to 16 context nodes around their connected spine anchors
-    const contextCandidates = walkthrough.subgraphNodes
-      .filter((n) => !positioned.has(n.id))
-      .slice(0, 16);
-
-    contextCandidates.forEach((cNode, idx) => {
-      const linkedEdge = walkthrough.subgraphEdges.find(
-        (e) =>
-          (e.from === cNode.id && positioned.has(e.to)) ||
-          (e.to === cNode.id && positioned.has(e.from))
-      );
-
-      let anchorX = 180 + ((idx * 170) % (canvasW - 260));
-      let anchorY = centerY;
-
-      if (linkedEdge) {
-        const anchorId = positioned.has(linkedEdge.from) ? linkedEdge.from : linkedEdge.to;
-        const anchor = positioned.get(anchorId);
-        if (anchor) {
-          anchorX = anchor.x;
-          anchorY = anchor.y;
-        }
-      }
-
-      const topSide = idx % 2 === 0;
-      const spreadX = ((idx % 3) - 1) * 95;
-      const y = topSide ? Math.max(68, anchorY - 148 - (idx % 2) * 28) : Math.min(canvasH - 68, anchorY + 148 + (idx % 2) * 28);
-      const x = Math.max(95, Math.min(canvasW - 95, anchorX + spreadX));
-
-      positioned.set(cNode.id, {
-        id: cNode.id,
-        label: cNode.label,
-        sourceFile: cNode.source_file,
-        x,
-        y,
-        stepIndex: null,
-        phase: null,
-        isContext: true,
-      });
-    });
-
-    // Build explicit consecutive spine edges for the walkthrough animation
-    const spine: Array<{
-      id: string;
-      fromId: string;
-      toId: string;
-      toStepIndex: number;
-      label: string;
-    }> = [];
-
-    for (let i = 1; i < steps.length; i++) {
-      const prevStep = steps[i - 1];
-      const currStep = steps[i];
-      const fromId = currStep.fromNodeId && positioned.has(currStep.fromNodeId)
-        ? currStep.fromNodeId
-        : prevStep.nodeId;
-      const toId = currStep.nodeId;
-      if (fromId === toId) continue;
-
-      const matchingGraphEdge = walkthrough.subgraphEdges.find(
-        (e) =>
-          (e.from === fromId && e.to === toId) ||
-          (e.from === toId && e.to === fromId)
-      );
-
-      spine.push({
-        id: `spine-${i}-${fromId}-${toId}`,
-        fromId,
-        toId,
-        toStepIndex: i,
-        label: currStep.edgeLabel || matchingGraphEdge?.label || 'calls',
-      });
-    }
-
-    const contextEdges = walkthrough.subgraphEdges.filter(
-      (e) =>
-        positioned.has(e.from) &&
-        positioned.has(e.to) &&
-        !spine.some(
-          (s) =>
-            (s.fromId === e.from && s.toId === e.to) ||
-            (s.fromId === e.to && s.toId === e.from)
-        )
-    );
-
-    return {
-      nodes: Array.from(positioned.values()),
-      edges: contextEdges.slice(0, 32),
-      spineEdges: spine,
-      width: canvasW,
-      height: canvasH,
-    };
+  const activeStepRenderId = `step-${activeStepIndex}`;
+  const hoveredNode = hoveredRenderId ? nodeMap.get(hoveredRenderId) : null;
+  const hasContextCandidates = useMemo(() => {
+    const usedIds = new Set(walkthrough.steps.map((s) => s.nodeId));
+    return walkthrough.subgraphNodes.some((n) => !usedIds.has(n.id));
   }, [walkthrough]);
-
-  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
-  const activeStep = walkthrough.steps[activeStepIndex];
-  const hoveredNode = hoveredNodeId ? nodeMap.get(hoveredNodeId) : null;
-
-  const makeCurvePath = (a: PositionedNode, b: PositionedNode) => {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const ctrlOffset = Math.max(40, Math.abs(dx) * 0.42);
-    const c1x = a.x + (dx >= 0 ? ctrlOffset : -ctrlOffset);
-    const c1y = a.y + dy * 0.12;
-    const c2x = b.x - (dx >= 0 ? ctrlOffset : -ctrlOffset);
-    const c2y = b.y - dy * 0.12;
-    return `M ${a.x} ${a.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${b.x} ${b.y}`;
-  };
 
   const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if ((e.target as HTMLElement).closest('[data-node-interactive="true"]')) return;
@@ -212,19 +94,26 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
   };
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col overflow-hidden h-full min-h-[460px]">
+    <div
+      data-testid="animated-flow-graph"
+      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col overflow-hidden h-full min-h-[460px]"
+    >
       {/* Canvas Header */}
       <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-800/60">
         <div className="flex items-center gap-3 text-xs">
-          <span className="font-semibold text-slate-800 dark:text-slate-100">نقشه متحرک جریان درخواست</span>
-          <span className="text-slate-400 dark:text-slate-500" aria-hidden="true">·</span>
+          <span className="font-semibold text-slate-800 dark:text-slate-100">
+            نقشه منظم جریان درخواست
+          </span>
+          <span className="text-slate-400 dark:text-slate-500" aria-hidden="true">
+            ·
+          </span>
           <span className="text-slate-600 dark:text-slate-400 tabular-nums">
-            {walkthrough.steps.length} گام مسیر اصلی
+            {walkthrough.steps.length} گام (راست به چپ)
           </span>
         </div>
 
-        {/* Legend with explicit dual-coded labels */}
-        <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-600 dark:text-slate-300">
+        {/* Legend & Graph Controls */}
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-xs bg-amber-500 border border-amber-600 dark:border-amber-400" />
             <span>ورود</span>
@@ -238,7 +127,23 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
             <span>تکمیل‌شده</span>
           </span>
 
-          <div className="flex items-center gap-1 border-r border-slate-200 dark:border-slate-700 pr-3 mr-1">
+          {hasContextCandidates && (
+            <button
+              type="button"
+              onClick={() => setShowContext((v) => !v)}
+              aria-pressed={showContext}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
+                showContext
+                  ? 'border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              <span>وابستگی‌ها</span>
+            </button>
+          )}
+
+          <div className="flex items-center gap-1 border-r border-slate-200 dark:border-slate-700 pr-2.5">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(1.8, Number((z + 0.15).toFixed(2))))}
@@ -274,9 +179,12 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
       </div>
 
       {/* Interactive SVG Canvas */}
-      <div dir="ltr" className="relative flex-1 bg-slate-50/40 dark:bg-slate-950 overflow-hidden select-none">
+      <div
+        dir="ltr"
+        className="relative flex-1 bg-slate-50/40 dark:bg-slate-950 overflow-hidden select-none"
+      >
         <svg
-          viewBox={`0 0 ${width} ${height}`}
+          viewBox={`0 0 ${layout.width} ${layout.height}`}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
@@ -303,7 +211,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
               markerHeight="6"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill={isDark ? '#475569' : '#cbd5e1'} />
+              <path d="M 0 1 L 10 5 L 0 9 z" fill={isDark ? '#475569' : '#94a3b8'} />
             </marker>
 
             <marker
@@ -331,57 +239,68 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
             </marker>
           </defs>
 
-          <rect width={width} height={height} fill="url(#graph-grid)" />
+          <rect width={layout.width} height={layout.height} fill="url(#graph-grid)" />
 
           <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-            {/* Subtle background context edges */}
-            {edges.map((edge, idx) => {
-              const a = nodeMap.get(edge.from);
-              const b = nodeMap.get(edge.to);
+            {/* Subtle outer-track background context edges */}
+            {layout.contextEdges.map((edge) => {
+              const a = nodeMap.get(edge.fromRenderId);
+              const b = nodeMap.get(edge.toRenderId);
               if (!a || !b) return null;
+
               const isRelatedToActive =
-                activeStep && (edge.from === activeStep.nodeId || edge.to === activeStep.nodeId);
+                edge.fromRenderId === activeStepRenderId ||
+                edge.toRenderId === activeStepRenderId;
+              const geom = makeStepConnectorPath(a, b);
 
               return (
                 <path
-                  key={`ctx-${idx}-${edge.from}-${edge.to}`}
-                  d={makeCurvePath(a, b)}
+                  key={edge.id}
+                  d={geom.d}
                   fill="none"
                   stroke={
                     isRelatedToActive
-                      ? isDark ? '#64748b' : '#94a3b8'
-                      : isDark ? '#1e293b' : '#e2e8f0'
+                      ? isDark
+                        ? '#64748b'
+                        : '#94a3b8'
+                      : isDark
+                        ? '#1e293b'
+                        : '#cbd5e1'
                   }
                   strokeWidth={isRelatedToActive ? 1.5 : 1}
-                  strokeDasharray="3 3"
+                  strokeDasharray="4 4"
                   markerEnd="url(#arrow-muted)"
                 />
               );
             })}
 
             {/* Walkthrough spine edges + animated request packet */}
-            {spineEdges.map((edge) => {
-              const a = nodeMap.get(edge.fromId);
-              const b = nodeMap.get(edge.toId);
+            {layout.spineEdges.map((edge) => {
+              const a = nodeMap.get(edge.fromRenderId);
+              const b = nodeMap.get(edge.toRenderId);
               if (!a || !b) return null;
 
               const isCurrentEdge = edge.toStepIndex === activeStepIndex;
               const isVisitedEdge = edge.toStepIndex < activeStepIndex;
-              const pathD = makeCurvePath(a, b);
-              const midX = (a.x + b.x) / 2;
-              const midY = (a.y + b.y) / 2 - 12;
+              const geom = makeStepConnectorPath(a, b);
 
               return (
                 <g key={edge.id}>
                   <path
-                    d={pathD}
+                    d={geom.d}
                     fill="none"
                     stroke={
                       isCurrentEdge
-                        ? isDark ? '#38bdf8' : '#0284c7'
+                        ? isDark
+                          ? '#38bdf8'
+                          : '#0284c7'
                         : isVisitedEdge
-                          ? isDark ? '#10b981' : '#059669'
-                          : isDark ? '#334155' : '#cbd5e1'
+                          ? isDark
+                            ? '#10b981'
+                            : '#059669'
+                          : isDark
+                            ? '#334155'
+                            : '#cbd5e1'
                     }
                     strokeWidth={isCurrentEdge ? 3 : isVisitedEdge ? 2.2 : 1.75}
                     className={isCurrentEdge ? 'animate-flow-dash' : undefined}
@@ -394,30 +313,38 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                     }
                   />
 
-                  {/* Edge label */}
+                  {/* Clean edge label badge placed strictly on clear gap between cards */}
                   <rect
-                    x={midX - 28}
-                    y={midY - 9}
-                    width={56}
-                    height={16}
+                    x={geom.labelX - 30}
+                    y={geom.labelY - 9}
+                    width={60}
+                    height={17}
                     rx={4}
                     fill={isDark ? '#0f172a' : '#ffffff'}
                     stroke={
                       isCurrentEdge
-                        ? isDark ? '#0369a1' : '#bae6fd'
-                        : isDark ? '#334155' : '#e2e8f0'
+                        ? isDark
+                          ? '#0369a1'
+                          : '#bae6fd'
+                        : isDark
+                          ? '#334155'
+                          : '#e2e8f0'
                     }
                     strokeWidth={1}
                   />
                   <text
-                    x={midX}
-                    y={midY + 2}
+                    x={geom.labelX}
+                    y={geom.labelY + 2}
                     textAnchor="middle"
                     className="font-mono text-[9px]"
                     fill={
                       isCurrentEdge
-                        ? isDark ? '#7dd3fc' : '#0369a1'
-                        : isDark ? '#94a3b8' : '#64748b'
+                        ? isDark
+                          ? '#7dd3fc'
+                          : '#0369a1'
+                        : isDark
+                          ? '#94a3b8'
+                          : '#64748b'
                     }
                   >
                     {edge.label.slice(0, 10)}
@@ -430,7 +357,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                         <animateMotion
                           dur={isPlaying ? '1.15s' : '1.75s'}
                           repeatCount="indefinite"
-                          path={pathD}
+                          path={geom.d}
                         />
                       </circle>
                       <circle
@@ -442,7 +369,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                         <animateMotion
                           dur={isPlaying ? '1.15s' : '1.75s'}
                           repeatCount="indefinite"
-                          path={pathD}
+                          path={geom.d}
                         />
                       </circle>
                     </g>
@@ -451,35 +378,41 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
               );
             })}
 
-            {/* Context nodes */}
-            {nodes
+            {/* Collision-free outer-track Context Nodes */}
+            {layout.nodes
               .filter((n) => n.isContext)
               .map((node) => {
-                const isHovered = hoveredNodeId === node.id;
+                const isHovered = hoveredRenderId === node.renderId;
                 const shortLabel =
-                  node.label.length > 20 ? `${node.label.slice(0, 18)}…` : node.label;
+                  node.label.length > 19 ? `${node.label.slice(0, 17)}…` : node.label;
+                const halfW = node.width / 2;
+                const halfH = node.height / 2;
                 return (
                   <g
-                    key={node.id}
+                    key={node.renderId}
                     transform={`translate(${node.x}, ${node.y})`}
-                    onMouseEnter={() => setHoveredNodeId(node.id)}
-                    onMouseLeave={() => setHoveredNodeId(null)}
+                    onMouseEnter={() => setHoveredRenderId(node.renderId)}
+                    onMouseLeave={() => setHoveredRenderId(null)}
                     className="cursor-default"
                   >
                     <rect
-                      x={-68}
-                      y={-18}
-                      width={136}
-                      height={36}
+                      x={-halfW}
+                      y={-halfH}
+                      width={node.width}
+                      height={node.height}
                       rx={8}
                       fill={isDark ? '#0f172a' : '#ffffff'}
                       stroke={
                         isHovered
-                          ? isDark ? '#94a3b8' : '#64748b'
-                          : isDark ? '#334155' : '#cbd5e1'
+                          ? isDark
+                            ? '#94a3b8'
+                            : '#64748b'
+                          : isDark
+                            ? '#334155'
+                            : '#cbd5e1'
                       }
                       strokeWidth={1}
-                      opacity={isHovered ? 1 : 0.78}
+                      opacity={isHovered ? 1 : 0.85}
                     />
                     <text
                       x={0}
@@ -488,8 +421,12 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                       className="font-mono text-[10px]"
                       fill={
                         isHovered
-                          ? isDark ? '#f1f5f9' : '#0f172a'
-                          : isDark ? '#94a3b8' : '#64748b'
+                          ? isDark
+                            ? '#f1f5f9'
+                            : '#0f172a'
+                          : isDark
+                            ? '#94a3b8'
+                            : '#64748b'
                       }
                     >
                       {shortLabel}
@@ -498,8 +435,8 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                 );
               })}
 
-            {/* Primary Walkthrough Spine Nodes */}
-            {nodes
+            {/* Ordered Primary Walkthrough Spine Nodes */}
+            {layout.nodes
               .filter((n) => !n.isContext)
               .map((node) => {
                 const sIdx = node.stepIndex ?? 0;
@@ -523,7 +460,10 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                   badgeBg = isDark ? '#0ea5e9' : '#0284c7';
                   badgeText = isDark ? '#082f49' : '#ffffff';
                   phaseColor = isDark ? '#7dd3fc' : '#0369a1';
-                } else if (isVisited || (isCompletion && activeStepIndex === walkthrough.steps.length - 1)) {
+                } else if (
+                  isVisited ||
+                  (isCompletion && activeStepIndex === walkthrough.steps.length - 1)
+                ) {
                   fill = isDark ? '#022c22' : '#ecfdf5';
                   stroke = isDark ? '#10b981' : '#059669';
                   titleColor = isDark ? '#d1fae5' : '#064e3b';
@@ -540,27 +480,30 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                 }
 
                 const shortLabel =
-                  node.label.length > 21 ? `${node.label.slice(0, 19)}…` : node.label;
+                  node.label.length > 22 ? `${node.label.slice(0, 20)}…` : node.label;
                 const shortFile = node.sourceFile
                   ? node.sourceFile.split('/').slice(-2).join('/')
                   : '';
+                const halfW = node.width / 2;
+                const halfH = node.height / 2;
 
                 return (
                   <g
-                    key={node.id}
+                    key={node.renderId}
                     data-node-interactive="true"
+                    data-testid={`flow-node-${sIdx}`}
                     transform={`translate(${node.x}, ${node.y})`}
                     onClick={() => onSelectStep(sIdx)}
-                    onMouseEnter={() => setHoveredNodeId(node.id)}
-                    onMouseLeave={() => setHoveredNodeId(null)}
+                    onMouseEnter={() => setHoveredRenderId(node.renderId)}
+                    onMouseLeave={() => setHoveredRenderId(null)}
                     className="cursor-pointer"
                   >
                     {isActive && (
                       <rect
-                        x={-88}
-                        y={-36}
-                        width={176}
-                        height={72}
+                        x={-halfW - 4}
+                        y={-halfH - 4}
+                        width={node.width + 8}
+                        height={node.height + 8}
                         rx={14}
                         fill="none"
                         stroke={isDark ? '#38bdf8' : '#0ea5e9'}
@@ -570,28 +513,28 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                     )}
 
                     <rect
-                      x={-84}
-                      y={-32}
-                      width={168}
-                      height={64}
+                      x={-halfW}
+                      y={-halfH}
+                      width={node.width}
+                      height={node.height}
                       rx={10}
                       fill={fill}
                       stroke={stroke}
                       strokeWidth={isActive ? 2.5 : 1.5}
                     />
 
-                    {/* Step index badge */}
+                    {/* Step index badge on top-right inside RTL card */}
                     <rect
-                      x={-76}
-                      y={-24}
+                      x={halfW - 34}
+                      y={-halfH + 8}
                       width={26}
                       height={18}
                       rx={5}
                       fill={badgeBg}
                     />
                     <text
-                      x={-63}
-                      y={-12}
+                      x={halfW - 21}
+                      y={-halfH + 20}
                       textAnchor="middle"
                       className="font-mono text-[10px] font-semibold"
                       fill={badgeText}
@@ -599,11 +542,11 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                       {sIdx + 1}
                     </text>
 
-                    {/* Phase text */}
+                    {/* Phase label on top-left inside card */}
                     <text
-                      x={74}
-                      y={-12}
-                      textAnchor="end"
+                      x={-halfW + 10}
+                      y={-halfH + 20}
+                      textAnchor="start"
                       className="text-[10px] font-medium"
                       fill={phaseColor}
                     >
@@ -613,7 +556,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                     {/* Symbol name */}
                     <text
                       x={0}
-                      y={8}
+                      y={7}
                       textAnchor="middle"
                       className="font-mono text-[12px] font-semibold"
                       fill={titleColor}
@@ -625,12 +568,12 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
                     {shortFile && (
                       <text
                         x={0}
-                        y={24}
+                        y={25}
                         textAnchor="middle"
                         className="font-mono text-[9px]"
                         fill={fileColor}
                       >
-                        {shortFile.length > 26 ? `…${shortFile.slice(-24)}` : shortFile}
+                        {shortFile.length > 28 ? `…${shortFile.slice(-26)}` : shortFile}
                       </text>
                     )}
                   </g>
@@ -641,13 +584,22 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
 
         {/* Floating info footer inside graph viewport when hovering a node */}
         {hoveredNode && (
-          <div dir="rtl" className="absolute bottom-3 right-3 left-3 md:left-auto md:max-w-md bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border border-slate-200 dark:border-slate-700 rounded-lg px-3.5 py-2.5 text-xs shadow-xs pointer-events-none flex items-center justify-between gap-4">
+          <div
+            dir="rtl"
+            className="absolute bottom-3 right-3 left-3 md:left-auto md:max-w-md bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border border-slate-200 dark:border-slate-700 rounded-lg px-3.5 py-2.5 text-xs shadow-xs pointer-events-none flex items-center justify-between gap-4"
+          >
             <div className="min-w-0">
-              <div dir="ltr" className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+              <div
+                dir="ltr"
+                className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
+              >
                 {hoveredNode.label}
               </div>
               {hoveredNode.sourceFile && (
-                <div dir="ltr" className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                <div
+                  dir="ltr"
+                  className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate"
+                >
                   {hoveredNode.sourceFile}
                 </div>
               )}
@@ -655,7 +607,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
             {hoveredNode.stepIndex !== null && (
               <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-400 font-medium shrink-0">
                 <span>گام {hoveredNode.stepIndex + 1}</span>
-                <ArrowRight className="w-3 h-3" />
+                <ArrowLeft className="w-3 h-3" />
               </span>
             )}
           </div>

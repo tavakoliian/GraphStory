@@ -169,16 +169,21 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
         {/* Line-by-line Persian Explanations */}
         <div className="p-4 space-y-3 bg-white dark:bg-slate-900">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-              شرح خط‌به‌خط این بخش از کد
-            </h4>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                شرح دقیق و چرایی هر خط کد
+              </h4>
+              <span className="text-[11px] font-mono tabular-nums text-sky-700 dark:text-sky-400">
+                ({step.lineExplanations.length} خط)
+              </span>
+            </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               برای هایلایت شدن در کد روی هر خط کلیک کنید
             </span>
           </div>
 
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             {step.lineExplanations.map((item) => {
               const isSelected = activeLineNumber === item.lineNumber;
               return (
@@ -186,24 +191,24 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                   key={item.lineNumber}
                   type="button"
                   onClick={() => onSelectLine(item.lineNumber)}
-                  className={`w-full text-right rounded-lg border px-3 py-2.5 transition-colors cursor-pointer ${
+                  className={`w-full text-right rounded-lg border px-3.5 py-3 transition-colors cursor-pointer space-y-1.5 ${
                     isSelected
                       ? 'border-sky-300 dark:border-sky-500/60 bg-sky-50/70 dark:bg-sky-950/50'
                       : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400 shrink-0">
                       خط {item.lineNumber}
                     </span>
                     <code
                       dir="ltr"
-                      className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[70%]"
+                      className="font-mono text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-900/70 px-1.5 py-0.5 rounded truncate max-w-[78%]"
                     >
                       {item.codeLine.trim()}
                     </code>
                   </div>
-                  <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+                  <p className="text-[13px] text-slate-800 dark:text-slate-200 leading-7">
                     {item.explanation}
                   </p>
                 </button>

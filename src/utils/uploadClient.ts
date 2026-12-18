@@ -69,6 +69,7 @@ export function uploadProjectDigestWithProgress(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/analyze-project', true);
+    xhr.timeout = 150_000;
     xhr.setRequestHeader('Content-Type', 'application/json');
 
     let currentState: UploadProgressState = {
@@ -265,6 +266,15 @@ export function uploadProjectDigestWithProgress(
     xhr.onabort = () => {
       emitUpload({ stage: 'error' });
       reject(new Error('فرایند آپلود لغو شد.'));
+    };
+
+    xhr.ontimeout = () => {
+      emitUpload({ stage: 'error' });
+      reject(
+        new Error(
+          `زمان انتظار برای دریافت پاسخ از ${providerLabel} به پایان رسید (Timeout). لطفاً دوباره تلاش کنید یا مدل دیگری را امتحان کنید.`
+        )
+      );
     };
 
     xhr.send(payloadString);

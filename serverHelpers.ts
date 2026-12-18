@@ -6,6 +6,8 @@ export interface AiStreamProgressSnapshot {
   phase: AiStreamPhase;
   percent: number;
   streamedChars: number;
+  elapsedSeconds?: number;
+  statusHint?: string;
   projectTitle?: string;
   hasTitle: boolean;
   hasSummary: boolean;
@@ -65,7 +67,9 @@ export function extractStreamedAnalysisProgress(
   partialJson: string,
   phase: AiStreamPhase,
   thinkingEventsCount = 0,
-  thoughtHint?: string
+  thoughtHint?: string,
+  elapsedSeconds = 0,
+  statusHint?: string
 ): AiStreamProgressSnapshot {
   const hasTitle = /"projectTitle"\s*:/.test(partialJson);
   const hasSummary = /"(?:appSummary|architectureHighlight)"\s*:/.test(partialJson);
@@ -90,26 +94,28 @@ export function extractStreamedAnalysisProgress(
     }
   }
 
-  let percent = 6;
+  let percent = Math.min(13, 6 + Math.floor(Math.max(0, elapsedSeconds) / 2));
   if (phase === "thinking") {
-    percent = Math.min(28, 10 + thinkingEventsCount * 3);
+    percent = Math.min(42, Math.round(14 + 28 * (1 - Math.exp(-thinkingEventsCount / 8))));
   } else if (phase === "generating") {
-    let score = 30;
+    let score = 34;
     if (hasTitle) score += 6;
     if (hasSummary) score += 8;
     if (hasStory) score += 16;
     if (hasChapters) score += 10;
     if (hasFeatures) score += 6;
-    score += Math.min(20, discoveredFeatureTitles.length * 3);
+    score += Math.min(16, discoveredFeatureTitles.length * 3);
     // Smooth bonus for streamed characters if JSON keys appear in unusual order
     const charBonus = Math.min(8, Math.floor(partialJson.length / 600));
-    percent = Math.min(97, Math.max(30, score + charBonus));
+    percent = Math.min(97, Math.max(34, score + charBonus));
   }
 
   return {
     phase,
     percent,
     streamedChars: partialJson.length,
+    elapsedSeconds: Math.max(0, Math.floor(elapsedSeconds)),
+    ...(statusHint ? { statusHint } : {}),
     projectTitle,
     hasTitle,
     hasSummary,
@@ -892,6 +898,119 @@ export function normalizeProjectAnalysisResult(
   };
 }
 
+export function normalizeFeatureWalkthroughResult(
+  rawObj: Record<string, unknown>,
+  subgraphNodes: Array<Record<string, unknown>>
+): Record<string, unknown> {
+  const validNodeIds = new Set<string>(
+    subgraphNodes
+      .map((n) => (typeof n?.id === "string" ? n.id.trim() : ""))
+      .filter(Boolean)
+  );
+  const firstFallbackNodeId = validNodeIds.values().next().value ?? "step-node-1";
+
+  const phaseRank = (phase: unknown): number => {
+    if (phase === "entry") return 0;
+    if (phase === "completion") return 2;
+    return 1;
+  };
+
+  const rawSteps = Array.isArray(rawObj.steps) ? rawObj.steps : [];
+  const parsedSteps = rawSteps
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+    .map((s, originalIdx) => {
+      const rawPhase =
+        s.phase === "entry" || s.phase === "completion" || s.phase === "execution"
+          ? s.phase
+          : "execution";
+      const rawOrder =
+        typeof s.stepIndex === "number" && Number.isFinite(s.stepIndex)
+          ? s.stepIndex
+          : originalIdx + 1;
+
+      const rawNodeId = typeof s.nodeId === "string" ? s.nodeId.trim() : "";
+      const nodeId =
+        rawNodeId && (validNodeIds.size === 0 || validNodeIds.has(rawNodeId))
+          ? rawNodeId
+          : firstFallbackNodeId;
+
+      const rawExps = Array.isArray(s.lineExplanations) ? s.lineExplanations : [];
+      const lineExplanations = rawExps
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
+        .map((e, expIdx) => ({
+          lineNumber:
+            typeof e.lineNumber === "number" && Number.isFinite(e.lineNumber)
+              ? Math.max(1, Math.round(e.lineNumber))
+              : (typeof s.startLine === "number" ? Math.max(1, Math.round(s.startLine)) : 1) + expIdx,
+          codeLine: typeof e.codeLine === "string" ? e.codeLine : "",
+          explanation: typeof e.explanation === "string" ? e.explanation.trim() : "",
+        }))
+        .filter((e) => e.explanation.length > 0)
+        .sort((a, b) => a.lineNumber - b.lineNumber);
+
+      return {
+        _phaseRank: phaseRank(rawPhase),
+        _rawOrder: rawOrder,
+        _originalIdx: originalIdx,
+        phase: rawPhase,
+        title: typeof s.title === "string" ? s.title.trim() : `گام ${originalIdx + 1}`,
+        nodeId,
+        edgeLabel: typeof s.edgeLabel === "string" ? s.edgeLabel.trim() : undefined,
+        filePath: typeof s.filePath === "string" ? s.filePath.trim() : "",
+        symbolName: typeof s.symbolName === "string" ? s.symbolName.trim() : "",
+        startLine:
+          typeof s.startLine === "number" && Number.isFinite(s.startLine)
+            ? Math.max(1, Math.round(s.startLine))
+            : lineExplanations[0]?.lineNumber ?? 1,
+        endLine:
+          typeof s.endLine === "number" && Number.isFinite(s.endLine)
+            ? Math.max(1, Math.round(s.endLine))
+            : lineExplanations[lineExplanations.length - 1]?.lineNumber ?? 1,
+        codeSnippet: typeof s.codeSnippet === "string" ? s.codeSnippet : "",
+        lineExplanations,
+        narration: typeof s.narration === "string" ? s.narration.trim() : "",
+      };
+    });
+
+  // Sort strictly by causal lifecycle: entry -> execution (by stepIndex) -> completion
+  parsedSteps.sort((a, b) => {
+    if (a._phaseRank !== b._phaseRank) return a._phaseRank - b._phaseRank;
+    if (a._rawOrder !== b._rawOrder) return a._rawOrder - b._rawOrder;
+    return a._originalIdx - b._originalIdx;
+  });
+
+  const normalizedSteps = parsedSteps.map((s, idx) => {
+    const { _phaseRank: _pr, _rawOrder: _ro, _originalIdx: _oi, ...rest } = s;
+    const prevNodeId = idx > 0 ? parsedSteps[idx - 1].nodeId : undefined;
+    return {
+      ...rest,
+      stepIndex: idx + 1,
+      phase:
+        idx === 0
+          ? "entry"
+          : idx === parsedSteps.length - 1 && parsedSteps.length > 1
+            ? "completion"
+            : s.phase === "entry" || s.phase === "completion"
+              ? "execution"
+              : s.phase,
+      ...(prevNodeId ? { fromNodeId: prevNodeId } : {}),
+    };
+  });
+
+  return {
+    featureId: typeof rawObj.featureId === "string" ? rawObj.featureId.trim() : "feature",
+    featureTitle:
+      typeof rawObj.featureTitle === "string" ? rawObj.featureTitle.trim() : "تحلیل قابلیت",
+    entryPointSummary:
+      typeof rawObj.entryPointSummary === "string" ? rawObj.entryPointSummary.trim() : "",
+    completionSummary:
+      typeof rawObj.completionSummary === "string" ? rawObj.completionSummary.trim() : "",
+    fullAudioScript:
+      typeof rawObj.fullAudioScript === "string" ? rawObj.fullAudioScript.trim() : "",
+    steps: normalizedSteps,
+  };
+}
+
 export interface ParsedSseDelta {
   textDelta?: string;
   thinkingDelta?: string;
@@ -923,6 +1042,7 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
   let parsed: {
     type?: string;
     delta?: unknown;
+    text?: unknown;
     error?: { message?: string } | string;
     response?: { error?: { message?: string }; output_text?: string };
     choices?: Array<{
@@ -932,6 +1052,7 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
         refusal?: string | null;
         reasoning?: string | null;
         reasoning_content?: string | null;
+        tool_calls?: Array<{ function?: { arguments?: string } }>;
       };
       message?: {
         content?: unknown;
@@ -962,6 +1083,9 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
   if (parsed?.type === "response.output_text.delta" && typeof parsed.delta === "string") {
     return { textDelta: parsed.delta };
   }
+  if (parsed?.type === "response.output_text.done" && typeof parsed.text === "string" && parsed.text) {
+    return { textDelta: parsed.text };
+  }
   if (parsed?.type === "response.reasoning_summary_text.delta" && typeof parsed.delta === "string") {
     return { thinkingDelta: parsed.delta.trim().slice(0, 140) || undefined };
   }
@@ -984,8 +1108,11 @@ export function parseOpenAiSseDataLine(dataStr: string): ParsedSseDelta {
       ? reasoning.trim().slice(0, 140)
       : undefined;
 
+  const toolArgs = delta?.tool_calls?.[0]?.function?.arguments;
   const textDelta =
-    flattenContentParts(delta?.content) || flattenContentParts(choice?.message?.content);
+    flattenContentParts(delta?.content) ||
+    flattenContentParts(choice?.message?.content) ||
+    (typeof toolArgs === "string" ? toolArgs : "");
 
   return {
     ...(thinkingDelta ? { thinkingDelta } : {}),

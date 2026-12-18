@@ -468,22 +468,24 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           <>
             {/* Feature Entry -> Outcome Header Bar */}
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
-                    <span>{activeFeature.category}</span>
-                    <span aria-hidden="true">·</span>
-                    <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
-                      {activeFeature.entryFile}
-                    </code>
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
+                      <span>{activeFeature.category}</span>
+                      <span aria-hidden="true">·</span>
+                      <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
+                        {activeFeature.entryFile}
+                      </code>
+                    </div>
+                    <h1 className="text-lg font-bold text-slate-900 dark:text-slate-50">
+                      {activeWalkthrough.featureTitle}
+                    </h1>
                   </div>
-                  <h1 className="text-lg font-bold text-slate-900 dark:text-slate-50">
-                    {activeWalkthrough.featureTitle}
-                  </h1>
                 </div>
 
-                {/* Stepper Pills */}
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                {/* Stepper Buttons */}
+                <div className="flex flex-wrap items-center gap-1.5">
                   {activeWalkthrough.steps.map((s, idx) => {
                     const isCurrent = idx === activeStepIndex;
                     const isDone = idx < activeStepIndex;
@@ -528,8 +530,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             </section>
 
             {/* Dual Stage: Animated Graph + Synchronized Code & Line-by-Line Explanation */}
-            <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 gap-5 min-h-[520px]">
-              <div className="xl:col-span-7 min-h-[460px]">
+            <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+              <div className="xl:col-span-7 min-h-[460px] xl:h-[min(640px,calc(100vh-11rem))] xl:sticky xl:top-20">
                 <AnimatedFlowGraph
                   walkthrough={activeWalkthrough}
                   activeStepIndex={activeStepIndex}

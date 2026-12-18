@@ -12,6 +12,8 @@ export interface AiAnalysisProgressState {
   phase: AiStreamPhase;
   percent: number;
   streamedChars: number;
+  elapsedSeconds?: number;
+  statusHint?: string;
   projectTitle?: string;
   hasTitle: boolean;
   hasSummary: boolean;
@@ -154,10 +156,10 @@ export function getAiAnalysisStageLabel(ai: AiAnalysisProgressState): string {
     return 'تحلیل معماری با هوش مصنوعی تکمیل شد';
   }
   if (ai.phase === 'connecting') {
-    return 'در حال اتصال به مدل هوش مصنوعی و ارسال ساختار گراف...';
+    return ai.statusHint || 'در حال برقراری اتصال با سرور هوش مصنوعی...';
   }
   if (ai.phase === 'thinking') {
-    return 'هوش مصنوعی در حال استدلال روی معماری و وابستگی‌های پروژه است...';
+    return ai.statusHint || 'مدل متصل شد و در حال تحلیل معماری و آماده‌سازی خروجی است...';
   }
   if (ai.hasFeatures) {
     return ai.discoveredFeaturesCount > 0

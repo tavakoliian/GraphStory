@@ -188,10 +188,9 @@ test('streamProjectAnalysisAcrossProviders retries OpenAI without response_forma
       onTextChunk: () => {},
     });
 
-    assert.equal(seenBodies.length, 3);
-    assert.equal((seenBodies[0].response_format as { type?: string }).type, 'json_schema');
-    assert.equal((seenBodies[1].response_format as { type?: string }).type, 'json_object');
-    assert.equal(seenBodies[2].response_format, undefined);
+    assert.equal(seenBodies.length, 2);
+    assert.equal((seenBodies[0].response_format as { type?: string }).type, 'json_object');
+    assert.equal(seenBodies[1].response_format, undefined);
     assert.deepEqual(JSON.parse(result), { projectTitle: 'بدون json_object' });
   } finally {
     globalThis.fetch = originalFetch;
@@ -328,7 +327,7 @@ test('streamProjectAnalysisAcrossProviders recovers when OpenAI stream is trunca
       onTextChunk: () => {},
     });
 
-    assert.equal(callIndex, 2); // 1 rejected json_schema -> 1 json_object stream that repaired cleanly without extra call!
+    assert.equal(callIndex, 1); // Starts directly with json_object on stream and repairs truncated JSON without extra roundtrip!
     const parsed = JSON.parse(result);
     assert.equal(parsed.projectTitle, 'پروژه تست');
     assert.equal(parsed.features.length, 1);
@@ -396,4 +395,93 @@ test('streamProjectAnalysisAcrossProviders retries non-streaming OpenAI recovery
     globalThis.fetch = originalFetch;
   }
 });
+
+test('streamProjectAnalysisAcrossProviders recovers via non-streaming fallback when OpenAI stream stalls without text', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let canceledHungStream = false;
+
+  globalThis.fetch = (async (_url, init) => {
+    calls++;
+    const body = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
+    if (body.stream === true) {
+      // Simulate SSE connection opening with an initial reasoning chunk, then stalling indefinitely
+      const encoder = new TextEncoder();
+      const hungStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"بررسی اولیه"}}]}\n\n')
+          );
+          // Intentionally keep stream open with no text tokens
+        },
+        cancel() {
+          canceledHungStream = true;
+        },
+      });
+      return new Response(hungStream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content:
+                '{"projectTitle":"بازیابی از توقف استریم","appSummary":"خلاصه","overviewStoryScript":"داستان","overviewChapters":[],"features":[]}',
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const statusHints: string[] = [];
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: {
+        type: 'object',
+        properties: { projectTitle: { type: 'string' } },
+        required: ['projectTitle'],
+      },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+      onStatusHint: (hint) => statusHints.push(hint),
+      streamTimeouts: {
+        connectTimeoutMs: 300,
+        firstTextTimeoutMs: 50,
+        idleChunkTimeoutMs: 40,
+        fallbackTimeoutMs: 500,
+      },
+    });
+
+    assert.equal(calls, 2);
+    assert.equal(canceledHungStream, true);
+    assert.equal(JSON.parse(result).projectTitle, 'بازیابی از توقف استریم');
+    assert.ok(
+      statusHints.some((h) => /تأخیر|مستقیم/.test(h)),
+      `Expected stall recovery status hint, got: ${JSON.stringify(statusHints)}`
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

@@ -118,6 +118,73 @@ function prepareOpenAiStrictSchema(schema: Record<string, unknown>): {
   return { schema: cloned, strict: allObjectsFullyRequired };
 }
 
+class StreamStallError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StreamStallError";
+  }
+}
+
+export interface StreamTimeoutOptions {
+  connectTimeoutMs?: number;
+  firstTextTimeoutMs?: number;
+  idleChunkTimeoutMs?: number;
+  fallbackTimeoutMs?: number;
+}
+
+async function fetchWithAbortTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  isAborted: () => boolean,
+  providerLabel: string
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const pollAbort = setInterval(() => {
+    if (isAborted()) controller.abort();
+  }, 400);
+
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new StreamStallError(
+        `اتصال به سرور ${providerLabel} بیش از حد طول کشید (${Math.round(timeoutMs / 1000)} ثانیه).`
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    clearInterval(pollAbort);
+  }
+}
+
+async function raceWithIdleTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeoutMessage: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new StreamStallError(onTimeoutMessage)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function formatHttpProviderError(
   provider: ServerAiProviderId,
   status: number,
@@ -269,16 +336,57 @@ export async function checkProviderAndFetchModels(input: {
 async function readSseLinesFromBody(
   body: ReadableStream<Uint8Array>,
   isAborted: () => boolean,
-  onLine: (trimmedLine: string) => boolean | void
+  onLine: (trimmedLine: string) => boolean | void,
+  opts?: {
+    firstTextTimeoutMs?: number;
+    idleChunkTimeoutMs?: number;
+    hasReceivedText?: () => boolean;
+    hasSeenFinishReason?: () => boolean;
+    providerLabel?: string;
+  }
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let lineBuf = "";
   let stopEarly = false;
+  const startedAt = Date.now();
+  const firstTextTimeoutMs = opts?.firstTextTimeoutMs ?? 28_000;
+  const idleChunkTimeoutMs = opts?.idleChunkTimeoutMs ?? 20_000;
+  const label = opts?.providerLabel ?? "هوش مصنوعی";
 
   try {
     while (!isAborted() && !stopEarly) {
-      const { done, value } = await reader.read();
+      const hasText = opts?.hasReceivedText?.() ?? false;
+      const seenFinish = opts?.hasSeenFinishReason?.() ?? false;
+
+      let stepTimeoutMs = idleChunkTimeoutMs;
+      if (!hasText) {
+        const remainingFirstWindow = firstTextTimeoutMs - (Date.now() - startedAt);
+        if (remainingFirstWindow <= 0) {
+          throw new StreamStallError(`استریم ${label} پیش از شروع تولید متن متوقف ماند.`);
+        }
+        stepTimeoutMs = Math.min(idleChunkTimeoutMs, remainingFirstWindow);
+      } else if (seenFinish) {
+        // After finish_reason arrives, don't wait long if upstream forgot [DONE]
+        stepTimeoutMs = Math.min(idleChunkTimeoutMs, 3_500);
+      }
+
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await raceWithIdleTimeout(
+          reader.read(),
+          stepTimeoutMs,
+          `استریم ${label} بدون دریافت داده جدید متوقف شد.`
+        );
+      } catch (err) {
+        if (err instanceof StreamStallError && hasText && seenFinish) {
+          // Stream already finished generating text and just kept socket open
+          break;
+        }
+        throw err;
+      }
+
+      const { done, value } = readResult;
       if (done) {
         lineBuf += decoder.decode();
         break;
@@ -305,7 +413,7 @@ async function readSseLinesFromBody(
       }
     }
   } finally {
-    if (isAborted() || stopEarly) {
+    if (isAborted() || stopEarly || !(opts?.hasReceivedText?.() ?? true)) {
       reader.cancel().catch(() => undefined);
     }
   }
@@ -383,16 +491,21 @@ async function sendOpenAiChatRequest(params: {
   stream: boolean;
   schema?: Record<string, unknown>;
   level?: ReasoningLevel;
+  timeoutMs?: number;
+  isAborted?: () => boolean;
 }): Promise<Response> {
   const isReasoningModel = /^(?:o1|o3|o4|gpt-5)/i.test(params.model);
-  const strictCandidate = params.schema ? prepareOpenAiStrictSchema(params.schema) : null;
+  const strictCandidate = params.schema && !params.stream ? prepareOpenAiStrictSchema(params.schema) : null;
 
   type FormatMode = "json_schema" | "json_object" | "none";
   type TokenMode = "max_completion_tokens" | "max_tokens" | "none";
 
+  // During streaming, use fast json_object first (avoiding strict:true CFG delays on gateways/reasoning models)
   let formatMode: FormatMode = strictCandidate ? "json_schema" : "json_object";
   let tokenMode: TokenMode = isReasoningModel ? "max_completion_tokens" : "max_tokens";
   let includeReasoningEffort = isReasoningModel && !/^o1-(?:mini|preview)/i.test(params.model);
+  const timeoutMs = params.timeoutMs ?? (params.stream ? 25_000 : 75_000);
+  const isAborted = params.isAborted ?? (() => false);
 
   const doRequest = () => {
     const body: Record<string, unknown> = {
@@ -426,15 +539,21 @@ async function sendOpenAiChatRequest(params: {
       body.response_format = { type: "json_object" };
     }
 
-    return fetch(`${params.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${params.apiKey}`,
-        "Content-Type": "application/json",
-        Accept: params.stream ? "text/event-stream, application/json" : "application/json",
+    return fetchWithAbortTimeout(
+      `${params.baseUrl}/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          "Content-Type": "application/json",
+          Accept: params.stream ? "text/event-stream, application/json" : "application/json",
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-    });
+      timeoutMs,
+      isAborted,
+      "OpenAI"
+    );
   };
 
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -487,26 +606,36 @@ async function sendAnthropicMessageRequest(params: {
   fullSystem: string;
   prompt: string;
   stream: boolean;
+  timeoutMs?: number;
+  isAborted?: () => boolean;
 }): Promise<Response> {
   const defaultMaxTokens = /claude-3-(?:opus|sonnet|haiku)-2024/i.test(params.model) ? 4096 : 8192;
+  const timeoutMs = params.timeoutMs ?? (params.stream ? 25_000 : 75_000);
+  const isAborted = params.isAborted ?? (() => false);
 
   const makeRequest = (maxTokens: number) =>
-    fetch(`${params.baseUrl}/messages`, {
-      method: "POST",
-      headers: {
-        "x-api-key": params.apiKey,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-        accept: params.stream ? "text/event-stream, application/json" : "application/json",
+    fetchWithAbortTimeout(
+      `${params.baseUrl}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "x-api-key": params.apiKey,
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+          accept: params.stream ? "text/event-stream, application/json" : "application/json",
+        },
+        body: JSON.stringify({
+          model: params.model,
+          max_tokens: maxTokens,
+          ...(params.stream ? { stream: true } : {}),
+          system: params.fullSystem,
+          messages: [{ role: "user", content: params.prompt }],
+        }),
       },
-      body: JSON.stringify({
-        model: params.model,
-        max_tokens: maxTokens,
-        ...(params.stream ? { stream: true } : {}),
-        system: params.fullSystem,
-        messages: [{ role: "user", content: params.prompt }],
-      }),
-    });
+      timeoutMs,
+      isAborted,
+      "Anthropic"
+    );
 
   let res = await makeRequest(defaultMaxTokens);
   if (!res.ok && res.status === 400 && defaultMaxTokens > 4096) {
@@ -537,6 +666,8 @@ export async function streamProjectAnalysisAcrossProviders(params: {
   onStartThinking: () => void;
   onThoughtHint: (hint?: string) => void;
   onTextChunk: (delta: string) => void;
+  onStatusHint?: (hint: string) => void;
+  streamTimeouts?: StreamTimeoutOptions;
 }): Promise<string> {
   const {
     execConfig,
@@ -549,34 +680,54 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     onStartThinking,
     onThoughtHint,
     onTextChunk,
+    onStatusHint,
+    streamTimeouts,
   } = params;
+
+  const connectTimeoutMs = streamTimeouts?.connectTimeoutMs ?? 25_000;
+  const firstTextTimeoutMs = streamTimeouts?.firstTextTimeoutMs ?? 28_000;
+  const idleChunkTimeoutMs = streamTimeouts?.idleChunkTimeoutMs ?? 20_000;
+  const fallbackTimeoutMs = streamTimeouts?.fallbackTimeoutMs ?? 75_000;
 
   if (execConfig.provider === "gemini") {
     const client = execConfig.usedServerFallbackKey
       ? defaultAiClient
       : createGeminiClient(execConfig.apiKey);
 
+    onStatusHint?.("در حال ارسال درخواست تحلیل به Gemini...");
+
     if (execConfig.model.startsWith("gemini-4")) {
-      const stream = await client.interactions.create({
-        model: execConfig.model,
-        input: prompt,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: level,
-          thinking_summaries: "auto",
-        },
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema,
-        },
-        stream: true,
-        store: false,
-      });
+      const stream = await raceWithIdleTimeout(
+        client.interactions.create({
+          model: execConfig.model,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: level,
+            thinking_summaries: "auto",
+          },
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema,
+          },
+          stream: true,
+          store: false,
+        }),
+        connectTimeoutMs,
+        "برقراری ارتباط استریم با مدل جمینای بیش از حد طول کشید."
+      );
 
       let accumulated = "";
-      for await (const event of stream) {
-        if (isAborted()) break;
+      const iterator = stream[Symbol.asyncIterator]();
+      while (!isAborted()) {
+        const nextItem = await raceWithIdleTimeout(
+          iterator.next(),
+          accumulated ? idleChunkTimeoutMs : Math.max(firstTextTimeoutMs, 60_000),
+          "پاسخ مدل جمینای بیش از حد بدون خروجی متوقف ماند."
+        );
+        if (nextItem.done) break;
+        const event = nextItem.value;
         if (event.event_type === "error") {
           const errObj = event as { error?: { message?: string } };
           throw new Error(errObj.error?.message || "خطای استریم مدل جمینای");
@@ -626,30 +777,41 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     }
 
     // Standard Gemini API models (e.g., gemini-2.5-flash, gemini-2.5-pro, gemini-3-*)
-    onStartThinking();
     const supportsThinkingBudget = /2\.5|3\.|thinking/i.test(execConfig.model);
     const thinkingBudget = level === "low" ? 1024 : level === "medium" ? 4096 : 8192;
-    const responseStream = await client.models.generateContentStream({
-      model: execConfig.model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseJsonSchema: schema,
-        ...(supportsThinkingBudget
-          ? {
-              thinkingConfig: {
-                thinkingBudget,
-                includeThoughts: true,
-              },
-            }
-          : {}),
-      },
-    });
+    const responseStream = await raceWithIdleTimeout(
+      client.models.generateContentStream({
+        model: execConfig.model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: "application/json",
+          responseJsonSchema: schema,
+          ...(supportsThinkingBudget
+            ? {
+                thinkingConfig: {
+                  thinkingBudget,
+                  includeThoughts: true,
+                },
+              }
+            : {}),
+        },
+      }),
+      connectTimeoutMs,
+      "برقراری ارتباط استریم با مدل جمینای بیش از حد طول کشید."
+    );
+    onStartThinking();
 
     let accumulated = "";
-    for await (const chunk of responseStream) {
-      if (isAborted()) break;
+    const iterator = responseStream[Symbol.asyncIterator]();
+    while (!isAborted()) {
+      const nextItem = await raceWithIdleTimeout(
+        iterator.next(),
+        accumulated ? idleChunkTimeoutMs : Math.max(firstTextTimeoutMs, 45_000),
+        "پاسخ مدل جمینای بیش از حد بدون خروجی متوقف ماند."
+      );
+      if (nextItem.done) break;
+      const chunk = nextItem.value;
       const parts = chunk.candidates?.[0]?.content?.parts;
       if (Array.isArray(parts)) {
         for (const part of parts) {
@@ -677,57 +839,82 @@ export async function streamProjectAnalysisAcrossProviders(params: {
   const fullSystem = buildJsonSchemaSystemPrompt(systemInstruction, schema);
 
   if (execConfig.provider === "openai") {
-    onStartThinking();
-    const res = await sendOpenAiChatRequest({
-      baseUrl: execConfig.baseUrl,
-      apiKey: execConfig.apiKey,
-      model: execConfig.model,
-      fullSystem,
-      prompt,
-      stream: true,
-      schema,
-      level,
-    });
-
-    const contentType = res.headers.get("content-type") || "";
+    onStatusHint?.("در حال ارسال درخواست تحلیل به OpenAI...");
     let accumulated = "";
     let finishReason: string | undefined;
     let refusalMessage: string | undefined;
     let usedNonStreamingFallback = false;
+    let streamStalledReason: string | undefined;
 
-    if (contentType.includes("application/json") || !res.body) {
-      usedNonStreamingFallback = true;
-      const rawJson = await res.text();
-      const parsedPayload = parseProviderJsonResponse(rawJson, "OpenAI");
-      const directText = extractOpenAiMessageText(parsedPayload);
-      if (directText) {
-        accumulated = directText;
-        onTextChunk(directText);
-      }
-    } else {
-      await readSseLinesFromBody(res.body, isAborted, (trimmed) => {
-        if (!trimmed.startsWith("data:")) return;
-        const delta = parseOpenAiSseDataLine(trimmed.slice(5));
-        if (delta.errorMessage) {
-          throw new Error(delta.errorMessage);
-        }
-        if (delta.refusalMessage) {
-          refusalMessage = (refusalMessage ? `${refusalMessage} ` : "") + delta.refusalMessage;
-        }
-        if (delta.finishReason) {
-          finishReason = delta.finishReason;
-        }
-        if (delta.thinkingDelta) {
-          onThoughtHint(delta.thinkingDelta);
-        }
-        if (delta.textDelta) {
-          accumulated += delta.textDelta;
-          onTextChunk(delta.textDelta);
-        }
-        if (delta.done) {
-          return false;
-        }
+    try {
+      const res = await sendOpenAiChatRequest({
+        baseUrl: execConfig.baseUrl,
+        apiKey: execConfig.apiKey,
+        model: execConfig.model,
+        fullSystem,
+        prompt,
+        stream: true,
+        schema,
+        level,
+        timeoutMs: connectTimeoutMs,
+        isAborted,
       });
+
+      onStartThinking();
+      onStatusHint?.("اتصال برقرار شد؛ در حال انتظار برای شروع تولید پاسخ OpenAI...");
+
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("application/json") || !res.body) {
+        usedNonStreamingFallback = true;
+        const rawJson = await res.text();
+        const parsedPayload = parseProviderJsonResponse(rawJson, "OpenAI");
+        const directText = extractOpenAiMessageText(parsedPayload);
+        if (directText) {
+          accumulated = directText;
+          onTextChunk(directText);
+        }
+      } else {
+        await readSseLinesFromBody(
+          res.body,
+          isAborted,
+          (trimmed) => {
+            if (!trimmed.startsWith("data:")) return;
+            const delta = parseOpenAiSseDataLine(trimmed.slice(5));
+            if (delta.errorMessage) {
+              throw new Error(delta.errorMessage);
+            }
+            if (delta.refusalMessage) {
+              refusalMessage = (refusalMessage ? `${refusalMessage} ` : "") + delta.refusalMessage;
+            }
+            if (delta.finishReason) {
+              finishReason = delta.finishReason;
+            }
+            if (delta.thinkingDelta) {
+              onThoughtHint(delta.thinkingDelta);
+            }
+            if (delta.textDelta) {
+              accumulated += delta.textDelta;
+              onTextChunk(delta.textDelta);
+            }
+            if (delta.done) {
+              return false;
+            }
+          },
+          {
+            firstTextTimeoutMs,
+            idleChunkTimeoutMs,
+            hasReceivedText: () => accumulated.length > 0,
+            hasSeenFinishReason: () => Boolean(finishReason),
+            providerLabel: "OpenAI",
+          }
+        );
+      }
+    } catch (err) {
+      if (err instanceof StreamStallError && !isAborted()) {
+        streamStalledReason = err.message;
+      } else {
+        throw err;
+      }
     }
 
     if (refusalMessage && !accumulated.trim()) {
@@ -736,8 +923,15 @@ export async function streamProjectAnalysisAcrossProviders(params: {
 
     let repairedObj = repairAndParseJsonObject(accumulated);
 
-    // Automatic non-streaming recovery if stream returned empty OR invalid/incomplete JSON
+    // Automatic non-streaming recovery if stream stalled, returned empty, or gave invalid/incomplete JSON
     if (!repairedObj && !usedNonStreamingFallback && !isAborted()) {
+      onStartThinking();
+      onStatusHint?.(
+        streamStalledReason
+          ? "استریم با تأخیر مواجه شد؛ در حال دریافت مستقیم پاسخ از OpenAI..."
+          : "در حال تکمیل و بازیابی خروجی از OpenAI..."
+      );
+
       const recoveryPrompt =
         finishReason === "length" || accumulated.length > 0
           ? `${prompt}\n\nهشدار مهم: پاسخ قبلی ناقص قطع شد. لطفاً تمام خروجی را در یک شیء JSON معتبر، کامل و کمی فشرده‌تر بنویس تا انتهای JSON بسته شود.`
@@ -752,6 +946,8 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         stream: false,
         schema,
         level,
+        timeoutMs: fallbackTimeoutMs,
+        isAborted,
       });
       const rawJson = await fallbackRes.text();
       const parsedFallback = parseProviderJsonResponse(rawJson, "OpenAI") as {
@@ -776,6 +972,9 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     }
 
     if (!accumulated.trim()) {
+      if (streamStalledReason) {
+        throw new Error(streamStalledReason);
+      }
       return "";
     }
 
@@ -783,56 +982,88 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     throw new Error(`خروجی مدل OpenAI ساختار JSON معتبری نداشت (${detail}).`);
   }
 
-  // Anthropic Messages API (streaming SSE + automatic JSON-repair / non-streaming recovery)
-  onStartThinking();
-  const res = await sendAnthropicMessageRequest({
-    baseUrl: execConfig.baseUrl,
-    apiKey: execConfig.apiKey,
-    model: execConfig.model,
-    fullSystem,
-    prompt,
-    stream: true,
-  });
-
-  const contentType = res.headers.get("content-type") || "";
+  // Anthropic Messages API (streaming SSE + stall/JSON-repair non-streaming recovery)
+  onStatusHint?.("در حال ارسال درخواست تحلیل به Anthropic...");
   let accumulated = "";
   let stopReason: string | undefined;
   let usedNonStreamingFallback = false;
+  let streamStalledReason: string | undefined;
 
-  if (contentType.includes("application/json") || !res.body) {
-    usedNonStreamingFallback = true;
-    const rawJson = await res.text();
-    const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
-    if (directText) {
-      accumulated = directText;
-      onTextChunk(directText);
-    }
-  } else {
-    await readSseLinesFromBody(res.body, isAborted, (trimmed) => {
-      if (!trimmed.startsWith("data:")) return;
-      const delta = parseAnthropicSseDataLine(trimmed.slice(5));
-      if (delta.errorMessage) {
-        throw new Error(delta.errorMessage);
-      }
-      if (delta.finishReason) {
-        stopReason = delta.finishReason;
-      }
-      if (delta.thinkingDelta) {
-        onThoughtHint(delta.thinkingDelta);
-      }
-      if (delta.textDelta) {
-        accumulated += delta.textDelta;
-        onTextChunk(delta.textDelta);
-      }
-      if (delta.done) {
-        return false;
-      }
+  try {
+    const res = await sendAnthropicMessageRequest({
+      baseUrl: execConfig.baseUrl,
+      apiKey: execConfig.apiKey,
+      model: execConfig.model,
+      fullSystem,
+      prompt,
+      stream: true,
+      timeoutMs: connectTimeoutMs,
+      isAborted,
     });
+
+    onStartThinking();
+    onStatusHint?.("اتصال برقرار شد؛ در حال انتظار برای شروع تولید پاسخ Anthropic...");
+
+    const contentType = res.headers.get("content-type") || "";
+    if (contentType.includes("application/json") || !res.body) {
+      usedNonStreamingFallback = true;
+      const rawJson = await res.text();
+      const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
+      if (directText) {
+        accumulated = directText;
+        onTextChunk(directText);
+      }
+    } else {
+      await readSseLinesFromBody(
+        res.body,
+        isAborted,
+        (trimmed) => {
+          if (!trimmed.startsWith("data:")) return;
+          const delta = parseAnthropicSseDataLine(trimmed.slice(5));
+          if (delta.errorMessage) {
+            throw new Error(delta.errorMessage);
+          }
+          if (delta.finishReason) {
+            stopReason = delta.finishReason;
+          }
+          if (delta.thinkingDelta) {
+            onThoughtHint(delta.thinkingDelta);
+          }
+          if (delta.textDelta) {
+            accumulated += delta.textDelta;
+            onTextChunk(delta.textDelta);
+          }
+          if (delta.done) {
+            return false;
+          }
+        },
+        {
+          firstTextTimeoutMs,
+          idleChunkTimeoutMs,
+          hasReceivedText: () => accumulated.length > 0,
+          hasSeenFinishReason: () => Boolean(stopReason),
+          providerLabel: "Anthropic",
+        }
+      );
+    }
+  } catch (err) {
+    if (err instanceof StreamStallError && !isAborted()) {
+      streamStalledReason = err.message;
+    } else {
+      throw err;
+    }
   }
 
   let repairedObj = repairAndParseJsonObject(accumulated);
 
   if (!repairedObj && !usedNonStreamingFallback && !isAborted()) {
+    onStartThinking();
+    onStatusHint?.(
+      streamStalledReason
+        ? "استریم با تأخیر مواجه شد؛ در حال دریافت مستقیم پاسخ از Anthropic..."
+        : "در حال تکمیل و بازیابی خروجی از Anthropic..."
+    );
+
     const recoveryPrompt =
       stopReason === "max_tokens" || accumulated.length > 0
         ? `${prompt}\n\nهشدار مهم: پاسخ قبلی ناقص قطع شد. لطفاً فقط یک شیء JSON معتبر، کامل و فشرده برگردان تا انتهای JSON بسته شود.`
@@ -845,6 +1076,8 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       fullSystem,
       prompt: recoveryPrompt,
       stream: false,
+      timeoutMs: fallbackTimeoutMs,
+      isAborted,
     });
     const rawJson = await fallbackRes.text();
     const directText = extractAnthropicMessageText(parseProviderJsonResponse(rawJson, "Anthropic"));
@@ -860,6 +1093,9 @@ export async function streamProjectAnalysisAcrossProviders(params: {
   }
 
   if (!accumulated.trim()) {
+    if (streamStalledReason) {
+      throw new Error(streamStalledReason);
+    }
     return "";
   }
 
@@ -876,6 +1112,7 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
   schema: Record<string, unknown>;
 }): Promise<string> {
   const { execConfig, defaultAiClient, prompt, systemInstruction, level, schema } = params;
+  const featureTimeoutMs = 95_000;
 
   if (execConfig.provider === "gemini") {
     const client = execConfig.usedServerFallbackKey
@@ -883,32 +1120,40 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
       : createGeminiClient(execConfig.apiKey);
 
     if (execConfig.model.startsWith("gemini-4")) {
-      const interaction = await client.interactions.create({
-        model: execConfig.model,
-        input: prompt,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: level,
-        },
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema,
-        },
-        store: false,
-      });
+      const interaction = await raceWithIdleTimeout(
+        client.interactions.create({
+          model: execConfig.model,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: level,
+          },
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema,
+          },
+          store: false,
+        }),
+        featureTimeoutMs,
+        "تحلیل خط‌به‌خط قابلیت توسط جمینای بیش از حد طول کشید."
+      );
       return extractJsonObjectText(interaction.output_text ?? "");
     }
 
-    const response = await client.models.generateContent({
-      model: execConfig.model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseJsonSchema: schema,
-      },
-    });
+    const response = await raceWithIdleTimeout(
+      client.models.generateContent({
+        model: execConfig.model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: "application/json",
+          responseJsonSchema: schema,
+        },
+      }),
+      featureTimeoutMs,
+      "تحلیل خط‌به‌خط قابلیت توسط جمینای بیش از حد طول کشید."
+    );
     return extractJsonObjectText(response.text ?? "");
   }
 
@@ -928,6 +1173,7 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
       stream: false,
       schema,
       level,
+      timeoutMs: featureTimeoutMs,
     });
     const rawText = await res.text();
     const text = extractOpenAiMessageText(parseProviderJsonResponse(rawText, "OpenAI"));
@@ -943,6 +1189,7 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
     fullSystem,
     prompt,
     stream: false,
+    timeoutMs: featureTimeoutMs,
   });
   const rawText = await res.text();
   const text = extractAnthropicMessageText(parseProviderJsonResponse(rawText, "Anthropic"));

@@ -6,6 +6,7 @@ import { GoogleGenAI } from "@google/genai";
 import {
   extractFriendlyGeminiError,
   extractStreamedAnalysisProgress,
+  normalizeFeatureWalkthroughResult,
   normalizeProjectAnalysisResult,
   repairAndParseJsonObject,
   sanitizeApiKey,
@@ -195,7 +196,7 @@ app.post("/api/analyze-project", async (req, res) => {
       "شما یک معمار ارشد نرم‌افزار و قصه‌گوی فنی هستید که پروژه‌های نرم‌افزاری را به زبان فارسی روان، داستانی و آموزشی توضیح می‌دهید.",
       `راهنمای پلن انتخاب‌شده (${plan.title} - ${plan.levelLabel}): ${plan.systemHint}`,
       "بر اساس داده‌های ساختاریافته زیر که از خروجی ابزار Graphify استخراج شده‌اند:",
-      `۱. یک داستان کلی و جذاب (overviewStoryScript) به زبان فارسی بنویسید که مخصوص تبدیل به صدا (TTS) باشد؛ بنابراین از علامت‌های مارک‌داون، بکتیک، کدنویسی یا خط تیره تزیینی استفاده نکنید و جمله‌ها را روان، شنیدنی و پیوسته بنویسید تا گوینده آن را مانند روایت یک مستند فنی درباره هدف و کارکرد اپلیکیشن بخواند (حدود ${plan.storyWordRange}).`,
+      `۱. یک داستان کلی و جذاب (overviewStoryScript) به زبان فارسی بنویسید که مخصوص تبدیل به صدا (TTS) باشد؛ بنابراین از علامت‌های مارک‌داون، بکتیک، کدنویسی یا خط تیره تزیینی استفاده نکنید. هرگز متن را به فهرست‌کردن نام فایل‌ها یا نام توابع محدود نکنید؛ به‌جای آن توضیح دهید این اپلیکیشن چه مسئله‌ای را حل می‌کند، هر لایه معماری چرا ساخته شده و درخواست کاربر چگونه از شروع تا نتیجه نهایی پردازش می‌شود (حدود ${plan.storyWordRange}).`,
       `۲. بخش‌های اصلی داستان را در ${plan.chaptersRange} دسته‌بندی کنید (overviewChapters).`,
       `۳. فهرستی از ${plan.featuresRange} واقعی این اپلیکیشن استخراج کنید (features — بر اساس routeها، action/loaderها، سرویس‌ها و هاب‌های گراف). برای هر قابلیت:`,
       "   - id یکتا و انگلیسی کوتاه",
@@ -295,6 +296,9 @@ app.post("/api/analyze-project", async (req, res) => {
       res.write(`${JSON.stringify(payload)}\n`);
     };
 
+    const startedAt = Date.now();
+    const getElapsedSeconds = () => Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+
     let phase: AiStreamPhase = "connecting";
     let thinkingCount = 0;
     let accumulatedText = "";
@@ -303,25 +307,40 @@ app.post("/api/analyze-project", async (req, res) => {
     let lastTitleFound = false;
     let lastStoryFound = false;
     let lastThoughtHint: string | undefined;
+    let statusHint: string | undefined;
+    let maxEmittedPercent = 0;
 
-    writeEvent({
-      type: "progress",
-      snapshot: extractStreamedAnalysisProgress("", "connecting", 0),
-    });
+    const emitProgressSnapshot = (snapshot: ReturnType<typeof extractStreamedAnalysisProgress>) => {
+      const clampedPercent = Math.max(maxEmittedPercent, snapshot.percent);
+      maxEmittedPercent = clampedPercent;
+      writeEvent({
+        type: "progress",
+        snapshot: {
+          ...snapshot,
+          percent: clampedPercent,
+        },
+      });
+    };
+
+    emitProgressSnapshot(
+      extractStreamedAnalysisProgress("", "connecting", 0, undefined, 0, statusHint)
+    );
 
     const heartbeat = setInterval(() => {
       if (clientClosed || phase === "generating") return;
-      phase = "thinking";
-      thinkingCount += 1;
-      writeEvent({
-        type: "progress",
-        snapshot: extractStreamedAnalysisProgress(
+      if (phase === "thinking") {
+        thinkingCount += 1;
+      }
+      emitProgressSnapshot(
+        extractStreamedAnalysisProgress(
           accumulatedText,
           phase,
           thinkingCount,
-          lastThoughtHint
-        ),
-      });
+          lastThoughtHint,
+          getElapsedSeconds(),
+          statusHint
+        )
+      );
     }, 1200);
 
     let rawText = "";
@@ -335,18 +354,32 @@ app.post("/api/analyze-project", async (req, res) => {
         level,
         schema: projectSchema,
         isAborted: () => clientClosed,
+        onStatusHint: (hint) => {
+          statusHint = hint;
+          emitProgressSnapshot(
+            extractStreamedAnalysisProgress(
+              accumulatedText,
+              phase,
+              thinkingCount,
+              lastThoughtHint,
+              getElapsedSeconds(),
+              statusHint
+            )
+          );
+        },
         onStartThinking: () => {
           if (phase === "connecting") {
             phase = "thinking";
-            writeEvent({
-              type: "progress",
-              snapshot: extractStreamedAnalysisProgress(
+            emitProgressSnapshot(
+              extractStreamedAnalysisProgress(
                 accumulatedText,
                 phase,
                 thinkingCount,
-                lastThoughtHint
-              ),
-            });
+                lastThoughtHint,
+                getElapsedSeconds(),
+                statusHint
+              )
+            );
           }
         },
         onThoughtHint: (hint) => {
@@ -356,15 +389,16 @@ app.post("/api/analyze-project", async (req, res) => {
           const now = Date.now();
           if (now - lastEmitAt >= 150) {
             lastEmitAt = now;
-            writeEvent({
-              type: "progress",
-              snapshot: extractStreamedAnalysisProgress(
+            emitProgressSnapshot(
+              extractStreamedAnalysisProgress(
                 accumulatedText,
                 phase,
                 thinkingCount,
-                lastThoughtHint
-              ),
-            });
+                lastThoughtHint,
+                getElapsedSeconds(),
+                statusHint
+              )
+            );
           }
         },
         onTextChunk: (delta) => {
@@ -374,7 +408,9 @@ app.post("/api/analyze-project", async (req, res) => {
             accumulatedText,
             phase,
             thinkingCount,
-            lastThoughtHint
+            lastThoughtHint,
+            getElapsedSeconds(),
+            statusHint
           );
           const now = Date.now();
           const milestoneChanged =
@@ -387,7 +423,7 @@ app.post("/api/analyze-project", async (req, res) => {
             lastFeaturesCount = snapshot.discoveredFeaturesCount;
             lastTitleFound = snapshot.hasTitle;
             lastStoryFound = snapshot.hasStory;
-            writeEvent({ type: "progress", snapshot });
+            emitProgressSnapshot(snapshot);
           }
         },
       });
@@ -427,7 +463,14 @@ app.post("/api/analyze-project", async (req, res) => {
     writeEvent({
       type: "progress",
       snapshot: {
-        ...extractStreamedAnalysisProgress(finalText, "generating", thinkingCount, lastThoughtHint),
+        ...extractStreamedAnalysisProgress(
+          finalText,
+          "generating",
+          thinkingCount,
+          lastThoughtHint,
+          getElapsedSeconds(),
+          statusHint
+        ),
         percent: 100,
       },
     });
@@ -499,18 +542,20 @@ app.post("/api/analyze-feature", async (req, res) => {
       `قابلیت انتخاب‌شده: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
       `سطح استدلال انتخابی (${plan.title}): ${plan.systemHint}`,
       "",
-      `وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی و کاملاً دقیق از مسیر اجرای این قابلیت است. مسیر باید در ${plan.walkthroughStepsRange} مرتب از لحظه ورود درخواست تا پایان اجرا چیده شود:`,
-      "- گام اول حتماً با phase برابر 'entry' باشد: دقیقاً توضیح دهد درخواست کجا وارد می‌شود (route، endpoint، action/loader، یا کامپوننت UI).",
-      "- گام‌های میانی با phase برابر 'execution' باشند: نشان دهند کدام توابع/سرویس‌ها پشت هم صدا زده می‌شوند و چه کدی اجرا می‌شود.",
-      "- گام آخر حتماً با phase برابر 'completion' باشد: نشان دهد در پایان کار چه اتفاقی می‌افتد (پاسخ HTTP، ثبت در دیتابیس، تغییر وضعیت UI یا ریدایرکت).",
+      `وظیفه شما طراحی یک روایت گام‌به‌گام، انیمیشنی، آموزشی و کاملاً عمیق از مسیر اجرای این قابلیت است. مسیر باید در ${plan.walkthroughStepsRange} دقیقاً به ترتیب زمانیِ از لحظه ورود درخواست تا پایان اجرا مرتب شود:`,
+      "- گام اول حتماً با phase برابر 'entry' باشد: دقیقاً توضیح دهد درخواست کاربر کجا و با چه داده‌ای وارد سیستم می‌شود و چرا این نقطه ورودی این ورودی‌ها را می‌گیرد.",
+      "- گام‌های میانی با phase برابر 'execution' باشند (به ترتیب دقیق اجرای واقعی از ۱ به بالا): نشان دهند در هر مرحله چه منطقی اجرا می‌شود، چه شرط‌ها یا تبدیل‌هایی روی داده انجام می‌گیرد و چرا این گام پیش از گام بعدی ضروری است.",
+      "- گام آخر حتماً با phase برابر 'completion' باشد: نشان دهد نتیجه نهایی چگونه آماده می‌شود، کجا ذخیره یا برگردانده می‌شود و کاربر چه خروجی‌ای دریافت می‌کند.",
       "",
-      "قواعد بسیار مهم:",
-      "۱. مقدار nodeId در هر گام باید دقیقاً یکی از idهای داخل subgraphNodes زیر باشد تا گراف همزمان روی همان گره روشن شود. برای گام‌های پس از گام اول، fromNodeId را گره قبلی در زنجیره قرار دهید.",
+      "قواعد اکید و الزامی (بسیار مهم):",
+      "۱. ممنوعیت مطلق اسم‌خوانیِ صرف: هرگز در narration، lineExplanations یا fullAudioScript صرفاً نام تابع، متد یا فایل را تکرار نکنید (مثلاً ننویسید «این خط تابع validateToken را صدا می‌زند» یا «سپس متد saveOrder اجرا می‌شود»). اگر نام یک تابع یا متغیر می‌آید، حتماً باید به زبان ساده توضیح دهید آن کد دقیقاً چه کاری انجام می‌دهد، چرا اینجا لازم است و چه داده‌ای را تغییر می‌دهد.",
+      "۲. ترتیب و شناسه گره‌ها: گام‌ها را دقیقاً از اولین نقطه ورود (stepIndex = 1) تا پایان (completion) مرتب کنید. مقدار nodeId در هر گام باید دقیقاً یکی از idهای داخل subgraphNodes زیر باشد و fromNodeId گره گام قبلی در زنجیره باشد.",
       hasRealFiles
-        ? "۲. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، codeSnippet باید دقیقاً بخشی از کد واقعی همان فایل باشد و startLine / endLine و lineExplanations دقیقاً منطبق با شماره خط‌های واقعی فایل باشند. برای هر خط کلیدی داخل قطعه کد (حداقل ۳ تا ۸ خط در هر گام)، در lineExplanations توضیح روشن فارسی بنویسید که آن خط دقیقاً چه کاری انجام می‌دهد."
-        : "۲. فایل‌های سورس‌کد در دسترس نیستند (حالت پیش‌نمایش نمونه). بر اساس نام توابع و فایل‌های گراف، یک کد شبه‌واقعی خوانا و مستند تولید کنید و در شروع codeSnippet با کامنت مشخص کنید که بازسازی‌شده از گراف است، و برای هر خط آن توضیح خط‌به‌خط بنویسید.",
-      "۳. متن narration در هر گام باید یک روایت صوتی فارسی روان و داستانی (۲ تا ۴ جمله، بدون علامت مارک‌داون یا بکتیک) باشد تا کاربر همزمان با انیمیشن گراف و هایلایت خط کد، آن را بشنود.",
-      "۴. در fullAudioScript کل داستان این قابلیت را در یک متن پیوسته و خوش‌آهنگ بدون علائم مارک‌داون جمع‌بندی کنید.",
+        ? "۳. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، یک قطعه کد متمرکز و معنادار (حدود ۶ تا ۱۴ خط از کد واقعی فایل) در codeSnippet قرار دهید که startLine و endLine دقیقاً منطبق با شماره خط‌های واقعی فایل باشند. سپس برای تک‌تک خطوط معنادار و غیرخالی داخل آن قطعه کد (بدون جا انداختن خط‌های کلیدی)، در lineExplanations توضیح بنویسید."
+        : "۳. فایل‌های سورس‌کد در دسترس نیستند (حالت پیش‌نمایش نمونه). بر اساس ساختار گراف، یک قطعه کد شبه‌واقعی خوانا و مستند (۶ تا ۱۲ خط) تولید کنید، در خط اول با کامنت مشخص کنید که بازسازی‌شده از گراف است، و برای تک‌تک خطوط آن توضیح خط‌به‌خط عمیق بنویسید.",
+      "۴. استاندارد توضیح هر خط کد (explanation داخل lineExplanations): هر توضیح باید ۲ تا ۳ جمله کامل و روشن فارسی باشد و دقیقاً بگوید: (الف) این خط چه عملیاتی روی چه متغیر/داده‌ای انجام می‌دهد، (ب) چرا این خط، شرط یا فراخوانی اینجا وجود دارد و اگر نباشد چه خطری یا خطایی رخ می‌دهد، و (پ) حاصل این خط چگونه در خط‌های بعدی استفاده می‌شود.",
+      "۵. استاندارد روایت صوتی هر گام (narration): برای هر گام ۴ تا ۶ جمله فارسی روان، داستانی و آموزشی (بدون علامت مارک‌داون یا بکتیک) بنویسید که منطق واقعی این بخش از کد، چرایی تصمیم‌ها، اعتبارسنجی‌ها و مسیر جابه‌جایی داده را طوری توضیح دهد که شنونده بدون دیدن کد هم بفهمد پشت صحنه چه اتفاقی می‌افتد و چرا.",
+      "۶. در fullAudioScript کل داستان این قابلیت را از لحظه ورود درخواست تا خروجی نهایی در یک متن پیوسته و خوش‌آهنگ بدون علائم مارک‌داون و بدون فهرست‌کردن خشکِ اسامی توابع جمع‌بندی کنید.",
       "",
       "گره‌های زیرگراف (subgraphNodes):",
       JSON.stringify(compactNodes),
@@ -604,7 +649,7 @@ app.post("/api/analyze-feature", async (req, res) => {
         defaultAiClient: ai,
         prompt,
         systemInstruction:
-          "فقط JSON ساختاریافته مطابق schema برگردان. توضیحات فارسی باید آموزشی، دقیق، صمیمی و منطبق بر خطوط کد واقعی و گره‌های Graphify باشد.",
+          "فقط JSON ساختاریافته مطابق schema برگردان. تو یک مربی ارشد نرم‌افزار و قصه‌گوی فنی هستی: از تکرار خشک و سطحی نام توابع یا متدها شدیداً پرهیز کن. برای تک‌تک خطوط کد و در کل روایت‌های صوتی، با زبان فارسی دقیق و آموزشی توضیح بده کد «چه کاری» انجام می‌دهد، «چرا» این خط لازم است و «چه تغییری» در داده یا وضعیت برنامه ایجاد می‌کند. ترتیب گام‌ها باید کاملاً منظم از entry به execution و در نهایت completion باشد.",
         level,
         schema: featureSchema,
       })
@@ -624,8 +669,12 @@ app.post("/api/analyze-feature", async (req, res) => {
       });
       return;
     }
+    const normalizedWalkthrough = normalizeFeatureWalkthroughResult(
+      parsed,
+      cleanSubgraphNodes as Array<Record<string, unknown>>
+    );
     res.json({
-      ...parsed,
+      ...normalizedWalkthrough,
       subgraphNodes: cleanSubgraphNodes,
       subgraphEdges: cleanSubgraphEdges,
     });

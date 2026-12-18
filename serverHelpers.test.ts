@@ -137,10 +137,25 @@ test('sanitizeFeaturePayload strips node_modules nodes, edges, feature refs, and
 });
 
 test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChapters titles', () => {
-  const thinkingSnap = extractStreamedAnalysisProgress('', 'thinking', 2, 'بررسی گراف');
+  const connectingEarly = extractStreamedAnalysisProgress('', 'connecting', 0, undefined, 0, 'در حال اتصال...');
+  assert.equal(connectingEarly.phase, 'connecting');
+  assert.equal(connectingEarly.percent, 6);
+  assert.equal(connectingEarly.elapsedSeconds, 0);
+  assert.equal(connectingEarly.statusHint, 'در حال اتصال...');
+
+  const connectingWait = extractStreamedAnalysisProgress('', 'connecting', 0, undefined, 10);
+  assert.equal(connectingWait.percent, 11);
+
+  const thinkingSnap = extractStreamedAnalysisProgress('', 'thinking', 2, 'بررسی گراف', 4);
   assert.equal(thinkingSnap.phase, 'thinking');
-  assert.equal(thinkingSnap.percent, 16);
+  assert.equal(thinkingSnap.percent, 20);
   assert.equal(thinkingSnap.thoughtHint, 'بررسی گراف');
+
+  const sustainedThinking = extractStreamedAnalysisProgress('', 'thinking', 12, 'تحلیل عمیق‌تر', 16);
+  assert.ok(
+    sustainedThinking.percent > 28 && sustainedThinking.percent <= 42,
+    `Expected thinking percent > 28 and <= 42, got ${sustainedThinking.percent}`
+  );
 
   const partial = `{
     "projectTitle": "سامانه \\"هوشمند\\" آموزش",
@@ -168,6 +183,7 @@ test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChap
 
 import {
   extractJsonObjectText,
+  normalizeFeatureWalkthroughResult,
   normalizeProjectAnalysisResult,
   parseAnthropicSseDataLine,
   parseOpenAiSseDataLine,
@@ -376,6 +392,85 @@ test('parseOpenAiSseDataLine captures finish_reason, refusal, and Responses API 
       })
     ),
     { textDelta: '{"projectTitle":"OK"}' }
+  );
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        type: 'response.output_text.done',
+        text: '{"projectTitle":"Done"}',
+      })
+    ),
+    { textDelta: '{"projectTitle":"Done"}' }
+  );
+
+  assert.deepEqual(
+    parseOpenAiSseDataLine(
+      JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ function: { arguments: '{"a":1}' } }] } }],
+      })
+    ),
+    { textDelta: '{"a":1}' }
+  );
+});
+
+test('normalizeFeatureWalkthroughResult sorts steps into entry -> execution -> completion order and sorts lineExplanations', () => {
+  const normalized = normalizeFeatureWalkthroughResult(
+    {
+      featureId: 'login',
+      featureTitle: 'ورود کاربر',
+      steps: [
+        {
+          stepIndex: 3,
+          phase: 'completion',
+          title: 'بازگشت پاسخ',
+          nodeId: 'n3',
+          lineExplanations: [
+            { lineNumber: 22, codeLine: 'return res.json(ok)', explanation: 'پاسخ نهایی را می‌فرستد.' },
+            { lineNumber: 20, codeLine: 'const ok = true;', explanation: 'نتیجه موفق را می‌سازد.' },
+          ],
+        },
+        {
+          stepIndex: 2,
+          phase: 'execution',
+          title: 'اعتبارسنجی رمز',
+          nodeId: 'invalid-hallucinated-id',
+          lineExplanations: [],
+        },
+        {
+          stepIndex: 1,
+          phase: 'entry',
+          title: 'دریافت درخواست',
+          nodeId: 'n1',
+          lineExplanations: [],
+        },
+      ],
+    },
+    [{ id: 'n1' }, { id: 'n2' }, { id: 'n3' }]
+  );
+
+  const steps = normalized.steps as Array<{
+    stepIndex: number;
+    phase: string;
+    nodeId: string;
+    fromNodeId?: string;
+    lineExplanations: Array<{ lineNumber: number }>;
+  }>;
+
+  assert.equal(steps.length, 3);
+  assert.deepEqual(
+    steps.map((s) => [s.stepIndex, s.phase]),
+    [
+      [1, 'entry'],
+      [2, 'execution'],
+      [3, 'completion'],
+    ]
+  );
+  assert.equal(steps[1].nodeId, 'n1'); // hallucinated id safely falls back to valid subgraph node
+  assert.equal(steps[2].fromNodeId, 'n1'); // continuous fromNodeId chain
+  assert.deepEqual(
+    steps[2].lineExplanations.map((l) => l.lineNumber),
+    [20, 22]
   );
 });
 
