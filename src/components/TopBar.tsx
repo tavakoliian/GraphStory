@@ -7,6 +7,7 @@ export type StudioTab = 'opener' | 'overview' | 'walkthrough';
 interface TopBarProps {
   activeTab: StudioTab;
   hasProject: boolean;
+  isLoading?: boolean;
   theme: ThemeMode;
   activeModelLabel?: string;
   onSelectTab: (tab: StudioTab) => void;
@@ -18,6 +19,7 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   hasProject,
+  isLoading = false,
   theme,
   activeModelLabel,
   onSelectTab,
@@ -110,8 +112,9 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           type="button"
+          disabled={isLoading}
           onClick={onTriggerFolderOpen}
-          className="inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 dark:bg-sky-600 dark:hover:bg-sky-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:focus-visible:outline-sky-400"
+          className="inline-flex items-center gap-2 px-3 sm:px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 dark:bg-sky-600 dark:hover:bg-sky-500 disabled:bg-sky-300 dark:disabled:bg-sky-900 dark:disabled:text-slate-300 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:focus-visible:outline-sky-400"
         >
           <FolderOpen className="w-4 h-4" />
           <span>باز کردن پوشه پروژه</span>

@@ -42,6 +42,7 @@ import { FeatureWalkthroughStudio } from './components/FeatureWalkthroughStudio'
 
 export default function App() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const pipelineRunningRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<StudioTab>('opener');
   const [bundle, setBundle] = useState<LoadedProjectBundle | null>(null);
@@ -75,10 +76,15 @@ export default function App() {
   const runFolderPipeline = async (
     loader: (onReadProgress: (p: FolderReadProgress) => void) => Promise<LoadedProjectBundle>
   ) => {
+    if (pipelineRunningRef.current) return;
+    pipelineRunningRef.current = true;
+
     const selectedLevel = reasoningLevel;
+    let pipelineFailed = false;
     setIsLoading(true);
     setErrorMessage(null);
     setAiProgress(INITIAL_AI_PROGRESS);
+    setActiveTab('opener');
 
     let latestState: UploadProgressState = {
       ...INITIAL_UPLOAD_PROGRESS,
@@ -91,6 +97,9 @@ export default function App() {
       measureDownloadSpeedBps(),
       measureUploadSpeedBps(),
     ]).then(([dlSpeed, upSpeed]) => {
+      if (pipelineFailed) {
+        return { dlSpeed, upSpeed };
+      }
       if (dlSpeed > 0 || upSpeed > 0) {
         latestState = {
           ...latestState,
@@ -149,10 +158,13 @@ export default function App() {
       setAnalysis(data);
       setActiveTab('overview');
     } catch (err) {
-      setUploadProgress({ ...latestState, stage: 'error' });
+      pipelineFailed = true;
+      latestState = { ...latestState, stage: 'error' };
+      setUploadProgress(latestState);
       setErrorMessage(err instanceof Error ? err.message : 'خطا در خواندن یا تحلیل پوشه پروژه');
       setActiveTab('opener');
     } finally {
+      pipelineRunningRef.current = false;
       setIsLoading(false);
     }
   };
@@ -187,6 +199,7 @@ export default function App() {
       <TopBar
         activeTab={activeTab}
         hasProject={Boolean(bundle && analysis)}
+        isLoading={isLoading}
         theme={theme}
         activeModelLabel={getActiveModelDisplayLabel(activeProviderConfig)}
         onSelectTab={setActiveTab}

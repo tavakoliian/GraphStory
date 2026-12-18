@@ -132,6 +132,71 @@ async function fetchWithAbortTimeout(
   }
 }
 
+async function readResponseTextWithTimeout(
+  res: Response,
+  timeoutMs: number,
+  isAborted: () => boolean,
+  providerLabel: string
+): Promise<string> {
+  const reader = res.body ? res.body.getReader() : null;
+  let readPromise: Promise<string>;
+  if (reader) {
+    const decoder = new TextDecoder();
+    let text = "";
+    readPromise = (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+        return text;
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    })();
+  } else {
+    readPromise = res.text();
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollAbort: ReturnType<typeof setInterval> | undefined;
+  const cancelBody = () => {
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
+  };
+
+  const guard = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      cancelBody();
+      reject(
+        new StreamStallError(
+          `اتصال به سرور ${providerLabel} بیش از حد طول کشید (${Math.round(timeoutMs / 1000)} ثانیه).`
+        )
+      );
+    }, timeoutMs);
+    pollAbort = setInterval(() => {
+      if (isAborted()) {
+        cancelBody();
+        reject(new StreamStallError(`اتصال به سرور ${providerLabel} به‌دلیل لغو درخواست متوقف شد.`));
+      }
+    }, 400);
+  });
+
+  try {
+    return await Promise.race([readPromise, guard]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (pollAbort) clearInterval(pollAbort);
+  }
+}
+
 async function raceWithIdleTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -190,6 +255,17 @@ function formatHttpProviderError(
   };
 }
 
+function createProviderHttpError(
+  provider: ServerAiProviderId,
+  status: number,
+  rawBody: string
+): Error {
+  const formatted = formatHttpProviderError(provider, status, rawBody);
+  const err = new Error(formatted.message) as Error & { statusCode?: number };
+  err.statusCode = formatted.status;
+  return err;
+}
+
 export function formatProviderRuntimeError(
   provider: ServerAiProviderId,
   err: unknown,
@@ -213,6 +289,18 @@ export function formatProviderRuntimeError(
     return {
       status: 504,
       message: msg.startsWith("خطا") ? msg : `خطا در ارتباط با ${label}: ${msg}`,
+    };
+  }
+  const statusCode = (err as { statusCode?: unknown } | null)?.statusCode;
+  if (
+    typeof statusCode === "number" &&
+    Number.isFinite(statusCode) &&
+    statusCode >= 400 &&
+    statusCode <= 599
+  ) {
+    return {
+      status: statusCode,
+      message: msg,
     };
   }
   if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|network/i.test(msg)) {
@@ -513,9 +601,14 @@ async function sendOpenAiChatRequest(params: {
     const res = await doRequest();
     if (res.ok) return res;
 
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextWithTimeout(res, timeoutMs, isAborted, "OpenAI").catch(
+      (readErr) => {
+        if (readErr instanceof StreamStallError) throw readErr;
+        return "";
+      }
+    );
     if (res.status !== 400) {
-      throw new Error(formatHttpProviderError("openai", res.status, errText).message);
+      throw createProviderHttpError("openai", res.status, errText);
     }
 
     let changed = false;
@@ -556,11 +649,11 @@ async function sendOpenAiChatRequest(params: {
     }
 
     if (!changed) {
-      throw new Error(formatHttpProviderError("openai", res.status, errText).message);
+      throw createProviderHttpError("openai", res.status, errText);
     }
   }
 
-  throw new Error(formatHttpProviderError("openai", 400, "پارامترهای درخواست با این مدل سازگار نبود.").message);
+  throw createProviderHttpError("openai", 400, "پارامترهای درخواست با این مدل سازگار نبود.");
 }
 
 async function sendAnthropicMessageRequest(params: {
@@ -602,17 +695,27 @@ async function sendAnthropicMessageRequest(params: {
 
   let res = await makeRequest(defaultMaxTokens);
   if (!res.ok && res.status === 400 && defaultMaxTokens > 4096) {
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextWithTimeout(res, timeoutMs, isAborted, "Anthropic").catch(
+      (readErr) => {
+        if (readErr instanceof StreamStallError) throw readErr;
+        return "";
+      }
+    );
     if (/max_tokens/i.test(errText)) {
       res = await makeRequest(4096);
     } else {
-      throw new Error(formatHttpProviderError("anthropic", res.status, errText).message);
+      throw createProviderHttpError("anthropic", res.status, errText);
     }
   }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(formatHttpProviderError("anthropic", res.status, errText).message);
+    const errText = await readResponseTextWithTimeout(res, timeoutMs, isAborted, "Anthropic").catch(
+      (readErr) => {
+        if (readErr instanceof StreamStallError) throw readErr;
+        return "";
+      }
+    );
+    throw createProviderHttpError("anthropic", res.status, errText);
   }
 
   return res;
@@ -848,7 +951,12 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         isAborted,
       });
 
-      const rawJson = await res.text();
+      const rawJson = await readResponseTextWithTimeout(
+        res,
+        requestTimeoutMs,
+        isAborted,
+        "OpenAI"
+      );
       const parsedPayload = parseProviderJsonResponse(rawJson, "OpenAI") as {
         choices?: Array<{ finish_reason?: string; message?: { refusal?: string } }>;
       };
@@ -940,7 +1048,12 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       timeoutMs: requestTimeoutMs,
       isAborted,
     });
-    const rawJson = await res.text();
+    const rawJson = await readResponseTextWithTimeout(
+      res,
+      requestTimeoutMs,
+      isAborted,
+      "Anthropic"
+    );
     const parsedPayload = parseProviderJsonResponse(rawJson, "Anthropic") as {
       stop_reason?: string;
     };

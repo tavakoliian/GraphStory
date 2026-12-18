@@ -20,6 +20,7 @@ import {
   checkProviderAndFetchModels,
   formatProviderRuntimeError,
   generateFeatureWalkthroughAcrossProviders,
+  normalizeServerProvider,
   resolveProviderExecConfig,
   streamProjectAnalysisAcrossProviders,
 } from "./serverProviders.ts";
@@ -27,12 +28,13 @@ import {
   getReasoningPlan,
   normalizeReasoningLevel,
 } from "./src/utils/reasoningPlans.ts";
+import { getSpeakableSpeechChunks, mergeWavBuffers } from "./speechHelpers.ts";
 
-if (fs.existsSync(path.resolve(process.cwd(), ".env"))) {
-  dotenv.config({ path: ".env", override: true, quiet: true });
-}
 if (fs.existsSync(path.resolve(process.cwd(), ".env.local"))) {
-  dotenv.config({ path: ".env.local", override: true, quiet: true });
+  dotenv.config({ path: ".env.local", override: false, quiet: true });
+}
+if (fs.existsSync(path.resolve(process.cwd(), ".env"))) {
+  dotenv.config({ path: ".env", override: false, quiet: true });
 }
 
 const app = express();
@@ -66,53 +68,6 @@ const audioAi = new GoogleGenAI({
 });
 
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Zephyr", "Fenrir"]);
-
-function cleanTextForSpeech(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/[*_#>|]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/**
- * Merges multiple 24kHz mono 16-bit PCM WAV buffers into a single valid RIFF WAV buffer.
- */
-function mergeWavBuffers(buffers: Buffer[]): Buffer {
-  if (buffers.length === 1) return buffers[0];
-  const pcmParts = buffers.map((buf) => (buf.length > 44 ? buf.subarray(44) : buf));
-  const totalPcmBytes = pcmParts.reduce((sum, part) => sum + part.length, 0);
-
-  const header = Buffer.alloc(44);
-  buffers[0].copy(header, 0, 0, Math.min(44, buffers[0].length));
-  header.writeUInt32LE(36 + totalPcmBytes, 4);
-  header.writeUInt32LE(totalPcmBytes, 40);
-
-  return Buffer.concat([header, ...pcmParts]);
-}
-
-function splitSpeechChunks(text: string, maxChars = 1100): string[] {
-  const cleaned = cleanTextForSpeech(text);
-  if (cleaned.length <= maxChars) return [cleaned];
-
-  const sentences = cleaned.split(/(?<=[.!؟\n])\s+/);
-  const chunks: string[] = [];
-  let current = "";
-
-  for (const sentence of sentences) {
-    if ((current + " " + sentence).trim().length > maxChars && current.trim().length > 0) {
-      chunks.push(current.trim());
-      current = sentence;
-    } else {
-      current = (current + " " + sentence).trim();
-    }
-  }
-  if (current.trim().length > 0) {
-    chunks.push(current.trim());
-  }
-  return chunks.length > 0 ? chunks : [cleaned.slice(0, maxChars)];
-}
 
 const NETWORK_PROBE_PAYLOAD = Buffer.alloc(32 * 1024, "g");
 
@@ -180,6 +135,11 @@ app.post("/api/analyze-project", async (req, res) => {
       return;
     }
 
+    execProvider = normalizeServerProvider(
+      providerConfig && typeof providerConfig === "object"
+        ? (providerConfig as { provider?: unknown }).provider
+        : undefined
+    );
     const execConfig = resolveProviderExecConfig(providerConfig, getGeminiApiKey());
     execProvider = execConfig.provider;
     execApiKey = execConfig.apiKey;
@@ -480,6 +440,17 @@ app.post("/api/analyze-project", async (req, res) => {
     writeEvent({ type: "result", data: parsed });
     res.end();
   } catch (err) {
+    const validationStatus = (err as { statusCode?: unknown } | null)?.statusCode;
+    if (validationStatus === 400) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!res.headersSent) {
+        res.status(400).json({ error: message });
+      } else if (!res.writableEnded) {
+        res.write(`${JSON.stringify({ type: "error", error: message })}\n`);
+        res.end();
+      }
+      return;
+    }
     const friendly = formatProviderRuntimeError(execProvider, err, execApiKey);
     if (!res.headersSent) {
       res.status(friendly.status).json({ error: friendly.message });
@@ -569,6 +540,11 @@ app.post("/api/analyze-feature", async (req, res) => {
       .filter(Boolean)
       .join("\n");
 
+    execProvider = normalizeServerProvider(
+      providerConfig && typeof providerConfig === "object"
+        ? (providerConfig as { provider?: unknown }).provider
+        : undefined
+    );
     const execConfig = resolveProviderExecConfig(providerConfig, getGeminiApiKey());
     execProvider = execConfig.provider;
     execApiKey = execConfig.apiKey;
@@ -838,6 +814,17 @@ app.post("/api/analyze-feature", async (req, res) => {
       res.json(resultPayload);
     }
   } catch (err) {
+    const validationStatus = (err as { statusCode?: unknown } | null)?.statusCode;
+    if (validationStatus === 400) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!res.headersSent) {
+        res.status(400).json({ error: message });
+      } else if (!res.writableEnded) {
+        res.write(`${JSON.stringify({ type: "error", error: message })}\n`);
+        res.end();
+      }
+      return;
+    }
     const friendly = formatProviderRuntimeError(execProvider, err, execApiKey);
     if (!res.headersSent) {
       res.status(friendly.status).json({ error: friendly.message });
@@ -867,7 +854,11 @@ app.post("/api/narrate", async (req, res) => {
         ? style.trim()
         : "Warm, articulate Persian educational software storyteller with clear pacing";
 
-    const chunks = splitSpeechChunks(text, 1050);
+    const chunks = getSpeakableSpeechChunks(text, 1050);
+    if (chunks.length === 0) {
+      res.status(400).json({ error: "متن برای تولید صدا ارسال نشده است." });
+      return;
+    }
     const wavBuffers: Buffer[] = [];
     const ttsClient = customGeminiKey
       ? new GoogleGenAI({

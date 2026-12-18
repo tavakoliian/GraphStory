@@ -461,6 +461,17 @@ export interface NormalizedProviderModel {
   label: string;
 }
 
+function isDisallowedIpv4Octets(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
 function isDisallowedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
@@ -476,16 +487,43 @@ function isDisallowedHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv6 private / link-local ranges
+  // IPv6 private / link-local / special ranges
   if (host.includes(":")) {
     if (
       host === "::" ||
       host === "::1" ||
       host.startsWith("fe80:") ||
       host.startsWith("fc") ||
-      host.startsWith("fd")
+      host.startsWith("fd") ||
+      host.startsWith("fec") ||
+      host.startsWith("fed") ||
+      host.startsWith("fee") ||
+      host.startsWith("fef") ||
+      host.startsWith("ff")
     ) {
       return true;
+    }
+
+    // IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 -> ::ffff:7f00:1)
+    const mappedMatch =
+      host.match(/^::ffff:(.+)$/) || host.match(/^0:0:0:0:0:ffff:(.+)$/);
+    if (mappedMatch) {
+      const tail = mappedMatch[1];
+      const dotted = tail.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+      let octets: number[] | null = null;
+      if (dotted) {
+        octets = [1, 2, 3, 4].map((idx) => Number(dotted[idx]));
+      } else {
+        const hexParts = tail.split(":");
+        if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+          const hi = parseInt(hexParts[0], 16);
+          const lo = parseInt(hexParts[1], 16);
+          octets = [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255];
+        }
+      }
+      if (octets && isDisallowedIpv4Octets(octets[0], octets[1])) {
+        return true;
+      }
     }
   }
 
@@ -493,14 +531,7 @@ function isDisallowedHost(hostname: string): boolean {
   const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    ) {
+    if (isDisallowedIpv4Octets(a, b)) {
       return true;
     }
   }
@@ -520,23 +551,29 @@ export function validateAndNormalizeProviderBaseUrl(
     provider === "openai" ? "https://api.openai.com/v1" : "https://api.anthropic.com";
   const text = typeof rawUrl === "string" && rawUrl.trim() ? rawUrl.trim() : fallback;
 
+  const invalidBaseUrlError = (message: string): Error => {
+    const err = new Error(message) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    return err;
+  };
+
   let parsed: URL;
   try {
     parsed = new URL(text);
   } catch {
-    throw new Error("آدرس Base URL نامعتبر است. یک آدرس معتبر مثل https://api.openai.com/v1 وارد کنید.");
+    throw invalidBaseUrlError("آدرس Base URL نامعتبر است. یک آدرس معتبر مثل https://api.openai.com/v1 وارد کنید.");
   }
 
   if (parsed.protocol !== "https:") {
-    throw new Error("آدرس Base URL باید امن بوده و با https:// شروع شود.");
+    throw invalidBaseUrlError("آدرس Base URL باید امن بوده و با https:// شروع شود.");
   }
 
   if (parsed.username || parsed.password) {
-    throw new Error("آدرس Base URL نباید شامل نام کاربری یا رمز عبور باشد.");
+    throw invalidBaseUrlError("آدرس Base URL نباید شامل نام کاربری یا رمز عبور باشد.");
   }
 
   if (isDisallowedHost(parsed.hostname)) {
-    throw new Error("آدرس Base URL مجاز نیست (شبکه‌های داخلی یا localhost مسدود هستند).");
+    throw invalidBaseUrlError("آدرس Base URL مجاز نیست (شبکه‌های داخلی یا localhost مسدود هستند).");
   }
 
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
@@ -705,6 +742,18 @@ export function sanitizeMalformedJson(raw: string): string {
     const ch = raw[i];
     if (inString) {
       if (escaped) {
+        if (ch === "\n" || ch === "\r" || ch === "\t" || ch.charCodeAt(0) < 0x20) {
+          if (out.endsWith("\\")) out = out.slice(0, -1);
+          if (ch === "\n") {
+            out += "\\n";
+          } else if (ch === "\r") {
+            out += "\\r";
+          } else if (ch === "\t") {
+            out += "\\t";
+          }
+          escaped = false;
+          continue;
+        }
         out += ch;
         escaped = false;
         continue;
@@ -955,17 +1004,32 @@ export function normalizeProjectAnalysisResult(
     .filter((ch) => ch.title.length > 0);
 
   const rawFeatures = Array.isArray(rawObj.features) ? rawObj.features : [];
-  const features = rawFeatures
-    .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+  const validRawFeatures = rawFeatures.filter((f): f is Record<string, unknown> =>
+    Boolean(f && typeof f === "object")
+  );
+  const explicitFeatureIds = new Set<string>();
+  for (const f of validRawFeatures) {
+    if (typeof f.id === "string" && f.id.trim()) {
+      explicitFeatureIds.add(f.id.trim());
+    }
+  }
+  const seenFeatureIds = new Set<string>();
+  const features = validRawFeatures
     .map((f, idx) => {
       const title = typeof f.title === "string" ? f.title.trim() : "";
       const summary = typeof f.summary === "string" ? f.summary.trim() : "";
       if (!title) return null;
+      const explicitId = typeof f.id === "string" && f.id.trim() ? f.id.trim() : "";
+      const baseId = explicitId || `feature-${idx + 1}`;
+      let id = baseId;
+      let suffix = 2;
+      while (seenFeatureIds.has(id) || (!explicitId && explicitFeatureIds.has(id))) {
+        id = `${baseId}-${suffix}`;
+        suffix++;
+      }
+      seenFeatureIds.add(id);
       return {
-        id:
-          typeof f.id === "string" && f.id.trim()
-            ? f.id.trim()
-            : `feature-${idx + 1}`,
+        id,
         title,
         summary: summary || title,
         category:
@@ -1034,6 +1098,7 @@ export function normalizeFeatureWalkthroughResult(
           : firstFallbackNodeId;
 
       const rawExps = Array.isArray(s.lineExplanations) ? s.lineExplanations : [];
+      const seenLineNumbers = new Set<number>();
       const lineExplanations = rawExps
         .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
         .map((e, expIdx) => ({
@@ -1045,7 +1110,23 @@ export function normalizeFeatureWalkthroughResult(
           explanation: typeof e.explanation === "string" ? e.explanation.trim() : "",
         }))
         .filter((e) => e.explanation.length > 0)
+        .filter((e) => {
+          if (seenLineNumbers.has(e.lineNumber)) return false;
+          seenLineNumbers.add(e.lineNumber);
+          return true;
+        })
         .sort((a, b) => a.lineNumber - b.lineNumber);
+
+      const startLine =
+        typeof s.startLine === "number" && Number.isFinite(s.startLine)
+          ? Math.max(1, Math.round(s.startLine))
+          : lineExplanations[0]?.lineNumber ?? 1;
+      const highestExplanationLine = lineExplanations[lineExplanations.length - 1]?.lineNumber ?? 1;
+      const rawEndLine =
+        typeof s.endLine === "number" && Number.isFinite(s.endLine)
+          ? Math.max(1, Math.round(s.endLine))
+          : lineExplanations[lineExplanations.length - 1]?.lineNumber ?? 1;
+      const endLine = Math.max(rawEndLine, startLine, highestExplanationLine);
 
       return {
         _phaseRank: phaseRank(rawPhase),
@@ -1057,14 +1138,8 @@ export function normalizeFeatureWalkthroughResult(
         edgeLabel: typeof s.edgeLabel === "string" ? s.edgeLabel.trim() : undefined,
         filePath: typeof s.filePath === "string" ? s.filePath.trim() : "",
         symbolName: typeof s.symbolName === "string" ? s.symbolName.trim() : "",
-        startLine:
-          typeof s.startLine === "number" && Number.isFinite(s.startLine)
-            ? Math.max(1, Math.round(s.startLine))
-            : lineExplanations[0]?.lineNumber ?? 1,
-        endLine:
-          typeof s.endLine === "number" && Number.isFinite(s.endLine)
-            ? Math.max(1, Math.round(s.endLine))
-            : lineExplanations[lineExplanations.length - 1]?.lineNumber ?? 1,
+        startLine,
+        endLine,
         codeSnippet: typeof s.codeSnippet === "string" ? s.codeSnippet : "",
         lineExplanations,
         narration: typeof s.narration === "string" ? s.narration.trim() : "",

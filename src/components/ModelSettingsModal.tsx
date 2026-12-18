@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -52,6 +52,11 @@ export const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({
   const [isChecking, setIsChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [checkSuccessMsg, setCheckSuccessMsg] = useState<string | null>(null);
+  const checkRequestIdRef = useRef(0);
+  const selectedProviderRef = useRef(selectedProvider);
+  selectedProviderRef.current = selectedProvider;
+  const localConfigsRef = useRef(localConfigs);
+  localConfigsRef.current = localConfigs;
 
   const buildSignature = (cfg: AiProviderConfig) =>
     `${cfg.provider}::${cfg.apiKey.trim()}::${cfg.baseUrl.trim()}`;
@@ -122,6 +127,12 @@ export const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({
   };
 
   const handleCheckConnection = async () => {
+    const checkedProvider = selectedProvider;
+    const checkedConfig = currentConfig;
+    const checkedProviderMeta = providerMeta;
+    const checkedSignature = buildSignature(checkedConfig);
+    const requestId = ++checkRequestIdRef.current;
+
     setIsChecking(true);
     setCheckError(null);
     setCheckSuccessMsg(null);
@@ -131,9 +142,9 @@ export const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          provider: selectedProvider,
-          apiKey: currentConfig.apiKey,
-          baseUrl: providerMeta.requiresBaseUrl ? currentConfig.baseUrl : undefined,
+          provider: checkedProvider,
+          apiKey: checkedConfig.apiKey,
+          baseUrl: checkedProviderMeta.requiresBaseUrl ? checkedConfig.baseUrl : undefined,
         }),
       });
 
@@ -145,52 +156,80 @@ export const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({
         error?: string;
       };
 
+      if (requestId !== checkRequestIdRef.current) return;
+      const stillOnCheckedProvider = selectedProviderRef.current === checkedProvider;
+
       if (!res.ok || !payload.ok || !Array.isArray(payload.models)) {
-        setCheckError(payload.error || 'بررسی اتصال با خطا مواجه شد.');
+        if (stillOnCheckedProvider) {
+          setCheckError(payload.error || 'بررسی اتصال با خطا مواجه شد.');
+        }
         return;
       }
 
       const nextModels = payload.models;
-      const nextBaseUrl =
-        providerMeta.requiresBaseUrl && payload.normalizedBaseUrl
+      const normalizedBaseUrl =
+        checkedProviderMeta.requiresBaseUrl && payload.normalizedBaseUrl
           ? payload.normalizedBaseUrl
-          : currentConfig.baseUrl;
+          : checkedConfig.baseUrl;
 
-      const existingModelMatches = nextModels.some((m) => m.id === currentConfig.model);
-      const preferredModel = existingModelMatches
-        ? currentConfig.model
-        : nextModels[0]?.id ?? currentConfig.model;
-
+      let verifiedSignature: string | null = null;
+      const latestConfig = localConfigsRef.current[checkedProvider];
+      const latestModelMatches = nextModels.some((m) => m.id === latestConfig.model);
+      const applyNormalizedBaseUrl = latestConfig.baseUrl.trim() === checkedConfig.baseUrl.trim();
+      const applyModel = latestConfig.model === checkedConfig.model;
       const updatedConfig: AiProviderConfig = {
-        ...currentConfig,
-        baseUrl: nextBaseUrl,
-        model: preferredModel,
+        ...latestConfig,
+        baseUrl: applyNormalizedBaseUrl ? normalizedBaseUrl : latestConfig.baseUrl,
+        model: applyModel
+          ? latestModelMatches
+            ? latestConfig.model
+            : nextModels[0]?.id ?? latestConfig.model
+          : latestConfig.model,
       };
-
+      if (
+        updatedConfig.apiKey.trim() === checkedConfig.apiKey.trim() &&
+        updatedConfig.baseUrl.trim() === normalizedBaseUrl.trim()
+      ) {
+        verifiedSignature = buildSignature(updatedConfig);
+      }
+      localConfigsRef.current = {
+        ...localConfigsRef.current,
+        [checkedProvider]: updatedConfig,
+      };
       setLocalConfigs((prev) => ({
         ...prev,
-        [selectedProvider]: updatedConfig,
+        [checkedProvider]: updatedConfig,
       }));
       setModelsMap((prev) => ({
         ...prev,
-        [selectedProvider]: nextModels,
+        [checkedProvider]: nextModels,
       }));
-      setVerifiedSignatureMap((prev) => ({
-        ...prev,
-        [selectedProvider]: buildSignature(updatedConfig),
-      }));
+      if (verifiedSignature) {
+        const signatureToStore = verifiedSignature;
+        setVerifiedSignatureMap((prev) => ({
+          ...prev,
+          [checkedProvider]: signatureToStore,
+        }));
+      }
 
-      setCheckSuccessMsg(
-        payload.usedServerFallbackKey
-          ? `اتصال با کلید پیش‌فرض سرور برقرار شد و ${nextModels.length} مدل دریافت شد.`
-          : `اتصال برقرار شد و توکن معتبر است (${nextModels.length} مدل دریافت شد).`
-      );
+      if (stillOnCheckedProvider) {
+        setCheckSuccessMsg(
+          payload.usedServerFallbackKey
+            ? `اتصال با کلید پیش‌فرض سرور برقرار شد و ${nextModels.length} مدل دریافت شد.`
+            : `اتصال برقرار شد و توکن معتبر است (${nextModels.length} مدل دریافت شد).`
+        );
+      }
     } catch (err) {
-      setCheckError(
-        err instanceof Error ? err.message : 'خطا در برقراری ارتباط با سرور برای بررسی توکن.'
-      );
+      if (requestId !== checkRequestIdRef.current) return;
+      if (selectedProviderRef.current === checkedProvider) {
+        setCheckError(
+          err instanceof Error ? err.message : 'خطا در برقراری ارتباط با سرور برای بررسی توکن.'
+        );
+      }
     } finally {
-      setIsChecking(false);
+      if (requestId === checkRequestIdRef.current) {
+        setIsChecking(false);
+      }
     }
   };
 

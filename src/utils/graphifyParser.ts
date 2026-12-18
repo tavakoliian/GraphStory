@@ -287,8 +287,14 @@ export function extractFeatureSubgraph(
     ]);
     for (const node of graph.nodes) {
       if (node.source_file && !shouldIgnorePath(node.source_file)) {
-        for (const tf of targetFiles) {
-          if (node.source_file === tf || node.source_file.endsWith(tf) || tf.endsWith(node.source_file)) {
+        const nodeSource = node.source_file.replace(/\\/g, '/');
+        for (const rawTf of targetFiles) {
+          const tf = rawTf.replace(/\\/g, '/');
+          if (
+            nodeSource === tf ||
+            nodeSource.endsWith(`/${tf}`) ||
+            tf.endsWith(`/${nodeSource}`)
+          ) {
             seedIds.add(node.id);
             break;
           }

@@ -29,6 +29,11 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
   const [audioError, setAudioError] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+  const autoplayTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const generateAbortRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
     return () => {
@@ -39,20 +44,53 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
   }, [audioUrl]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (autoplayTimeoutRef.current) {
+        clearTimeout(autoplayTimeoutRef.current);
+        autoplayTimeoutRef.current = null;
+      }
+      generateAbortRef.current?.abort();
+      generateAbortRef.current = null;
+      const audio = audioRef.current;
+      if (audio) {
+        audio.pause();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
-  }, [playbackRate]);
+  }, [playbackRate, audioUrl]);
+
+  const safePlay = async (audio: HTMLAudioElement) => {
+    try {
+      await audio.play();
+      if (isMountedRef.current) setAudioError(null);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (isMountedRef.current) {
+        setAudioError(err instanceof Error ? err.message : 'خطا در پخش فایل صوتی');
+      }
+    }
+  };
 
   const generateAndPlayAudio = async () => {
     if (audioUrl && generatedVoice === voice && audioRef.current) {
       if (isPlaying) {
         audioRef.current.pause();
       } else {
-        await audioRef.current.play();
+        await safePlay(audioRef.current);
       }
       return;
     }
+
+    generateAbortRef.current?.abort();
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
 
     setIsGeneratingAudio(true);
     setAudioError(null);
@@ -60,6 +98,7 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
       const res = await fetch('/api/narrate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           text: analysis.overviewStoryScript,
           voice,
@@ -68,6 +107,7 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
         }),
       });
       const data = await res.json();
+      if (!isMountedRef.current || controller.signal.aborted) return;
       if (!res.ok) {
         throw new Error(data.error || 'خطا در تولید فایل صوتی داستان');
       }
@@ -84,23 +124,34 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
       setAudioUrl(nextUrl);
       setGeneratedVoice(voice);
 
-      setTimeout(async () => {
-        if (audioRef.current) {
-          audioRef.current.playbackRate = playbackRate;
-          await audioRef.current.play();
-        }
+      if (autoplayTimeoutRef.current) {
+        clearTimeout(autoplayTimeoutRef.current);
+      }
+      autoplayTimeoutRef.current = setTimeout(() => {
+        autoplayTimeoutRef.current = null;
+        if (!isMountedRef.current || !audioRef.current) return;
+        audioRef.current.playbackRate = playbackRateRef.current;
+        void safePlay(audioRef.current);
       }, 60);
     } catch (err) {
-      setAudioError(err instanceof Error ? err.message : 'خطا در تولید صدا');
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (isMountedRef.current) {
+        setAudioError(err instanceof Error ? err.message : 'خطا در تولید صدا');
+      }
     } finally {
-      setIsGeneratingAudio(false);
+      if (generateAbortRef.current === controller) {
+        generateAbortRef.current = null;
+        if (isMountedRef.current) {
+          setIsGeneratingAudio(false);
+        }
+      }
     }
   };
 
   const handleRestart = () => {
     if (!audioRef.current) return;
     audioRef.current.currentTime = 0;
-    audioRef.current.play();
+    void safePlay(audioRef.current);
   };
 
   const formatSeconds = (sec: number) => {
@@ -242,7 +293,12 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
               onPause={() => setIsPlaying(false)}
               onEnded={() => setIsPlaying(false)}
               onTimeUpdate={() => setCurrentTime(audioRef.current?.currentTime || 0)}
-              onLoadedMetadata={() => setDuration(audioRef.current?.duration || 0)}
+              onLoadedMetadata={() => {
+                if (audioRef.current) {
+                  audioRef.current.playbackRate = playbackRateRef.current;
+                  setDuration(audioRef.current.duration || 0);
+                }
+              }}
               className="hidden"
             />
             <div className="flex items-center gap-3">

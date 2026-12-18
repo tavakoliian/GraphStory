@@ -32,6 +32,15 @@ import {
 import { AnimatedFlowGraph } from './AnimatedFlowGraph';
 import { SynchronizedCodePanel } from './SynchronizedCodePanel';
 
+function hashNarration(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 interface FeatureWalkthroughStudioProps {
   bundle: LoadedProjectBundle;
   analysis: ProjectAnalysisResponse;
@@ -77,6 +86,9 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlCacheRef = useRef<Record<string, string>>({});
   const playSessionRef = useRef(0);
+  const narrationAbortRef = useRef<AbortController | null>(null);
+  const autoAdvanceRef = useRef(autoAdvance);
+  autoAdvanceRef.current = autoAdvance;
   const prevProjectRef = useRef<{ bundle: LoadedProjectBundle; analysis: ProjectAnalysisResponse }>({
     bundle,
     analysis,
@@ -136,14 +148,24 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     }
     prevProjectRef.current = { bundle, analysis };
     playSessionRef.current += 1;
-    audioRef.current?.pause();
+    narrationAbortRef.current?.abort();
+    narrationAbortRef.current = null;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.onended = null;
+      audioRef.current.ontimeupdate = null;
+    }
     setIsPlaying(false);
+    setIsLoadingAudio(false);
     setWalkthroughCache({});
     setFeatureError(null);
     setFeatureProgress(null);
     setSelectedFeatureId(analysis.features[0]?.id ?? null);
     setActiveStepIndex(0);
     setActiveLineNumber(null);
+    setSearchQuery('');
+    setSelectedCategory('all');
+    setAudioError(null);
   }, [bundle, analysis]);
 
   // Fetch feature deep-dive once per unselected/uncached feature (with AbortController cleanup)
@@ -319,6 +341,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
   const stopAudio = () => {
     playSessionRef.current += 1;
+    narrationAbortRef.current?.abort();
+    narrationAbortRef.current = null;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.onended = null;
@@ -334,17 +358,21 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     if (!step) return;
 
     const mySession = ++playSessionRef.current;
+    narrationAbortRef.current?.abort();
+    narrationAbortRef.current = null;
     audioRef.current?.pause();
     setAudioError(null);
     setActiveStepIndex(stepIdx);
     const defaultLine = step.lineExplanations[0]?.lineNumber ?? step.startLine;
     setActiveLineNumber(defaultLine);
 
-    const cacheKey = `${activeWalkthrough.featureId}:${stepIdx}:${voice}`;
+    const cacheKey = `${activeWalkthrough.featureId}:${stepIdx}:${voice}:${hashNarration(step.narration ?? '')}`;
     let url = audioUrlCacheRef.current[cacheKey];
 
     if (!url) {
       setIsLoadingAudio(true);
+      const controller = new AbortController();
+      narrationAbortRef.current = controller;
       try {
         const res = await fetch('/api/narrate', {
           method: 'POST',
@@ -355,11 +383,13 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             geminiApiKey,
             style: 'Clear, engaging Persian software walkthrough narrator explaining code step by step',
           }),
+          signal: controller.signal,
         });
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'خطا در تولید صوت گام');
         }
+        if (mySession !== playSessionRef.current) return;
         const binary = atob(data.audioBase64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) {
@@ -369,12 +399,19 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         url = URL.createObjectURL(blob);
         audioUrlCacheRef.current[cacheKey] = url;
       } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
         if (mySession === playSessionRef.current) {
           setAudioError(err instanceof Error ? err.message : 'خطا در پخش صدا');
           setIsLoadingAudio(false);
           setIsPlaying(false);
         }
         return;
+      } finally {
+        if (narrationAbortRef.current === controller) {
+          narrationAbortRef.current = null;
+        }
       }
       if (mySession !== playSessionRef.current) return;
       setIsLoadingAudio(false);
@@ -400,7 +437,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
     audio.onended = () => {
       if (mySession !== playSessionRef.current) return;
-      if (autoAdvance && stepIdx + 1 < activeWalkthrough.steps.length) {
+      if (autoAdvanceRef.current && stepIdx + 1 < activeWalkthrough.steps.length) {
         playStepNarration(stepIdx + 1);
       } else {
         setIsPlaying(false);
@@ -431,6 +468,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     if (isPlaying) {
       playStepNarration(bounded);
     } else {
+      stopAudio();
       setActiveStepIndex(bounded);
       const step = activeWalkthrough.steps[bounded];
       setActiveLineNumber(step?.lineExplanations[0]?.lineNumber ?? step?.startLine ?? null);

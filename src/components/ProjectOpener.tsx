@@ -64,6 +64,8 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    const relatedTarget = e.relatedTarget as Node | null;
+    if (relatedTarget && e.currentTarget.contains(relatedTarget)) return;
     setIsDragging(false);
   };
 
@@ -71,6 +73,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
+    if (isLoading) return;
     if (e.dataTransfer) {
       onFolderDrop(e.dataTransfer);
     }
