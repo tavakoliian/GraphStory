@@ -69,7 +69,7 @@ export function uploadProjectDigestWithProgress(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/analyze-project', true);
-    xhr.timeout = 150_000;
+    xhr.timeout = 290_000;
     xhr.setRequestHeader('Content-Type', 'application/json');
 
     let currentState: UploadProgressState = {

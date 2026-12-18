@@ -393,3 +393,140 @@ test('streamProjectAnalysisAcrossProviders fails over from gemini-4-hydrogen 503
   assert.equal(JSON.parse(result).projectTitle, 'پاسخ جایگزین جمینای');
   assert.ok(statusHints.some((h) => h.includes('gemini-3.5-flash-lite')));
 });
+
+test('streamProjectAnalysisAcrossProviders retries OpenAI without response_format when initial content is empty', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: '' } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: '{"featureId":"f1","featureTitle":"تست بازیابی","steps":[]}',
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await generateFeatureWalkthroughAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test feature',
+      systemInstruction: 'test',
+      level: 'medium',
+      schema: { type: 'object' },
+    });
+
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[0].response_format, { type: 'json_object' });
+    assert.equal(bodies[1].response_format, undefined);
+    assert.equal(JSON.parse(result).featureTitle, 'تست بازیابی');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamProjectAnalysisAcrossProviders extracts OpenAI tool_calls arguments or parsed fallback JSON', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'tool_calls',
+            message: {
+              content: null,
+              tool_calls: [
+                {
+                  function: {
+                    arguments: '{"featureId":"tc1","featureTitle":"خروجی ابزار","steps":[]}',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await generateFeatureWalkthroughAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test feature',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: { type: 'object' },
+    });
+
+    assert.equal(JSON.parse(result).featureTitle, 'خروجی ابزار');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamProjectAnalysisAcrossProviders surfaces clear error on OpenAI content_filter instead of silent empty string', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        choices: [{ finish_reason: 'content_filter', message: { content: null } }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () =>
+        generateFeatureWalkthroughAcrossProviders({
+          execConfig: {
+            provider: 'openai',
+            apiKey: 'sk-test',
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-4o',
+            usedServerFallbackKey: false,
+          },
+          defaultAiClient: dummyAi,
+          prompt: 'test feature',
+          systemInstruction: 'test',
+          level: 'medium',
+          schema: { type: 'object' },
+        }),
+      /content_filter/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

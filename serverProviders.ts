@@ -310,8 +310,22 @@ export async function checkProviderAndFetchModels(input: {
 function extractOpenAiMessageText(payload: unknown): string {
   const rec = payload as {
     error?: { message?: string } | string;
+    output_text?: unknown;
+    output?: Array<{
+      content?: Array<{ text?: unknown; content?: unknown }>;
+    }>;
     choices?: Array<{
-      message?: { content?: unknown };
+      message?: {
+        content?: unknown;
+        parsed?: unknown;
+        tool_calls?: Array<{ function?: { arguments?: unknown } }>;
+        function_call?: { arguments?: unknown };
+        reasoning_content?: unknown;
+        reasoning?: unknown;
+      };
+      delta?: {
+        content?: unknown;
+      };
       text?: unknown;
     }>;
   } | null;
@@ -321,23 +335,81 @@ function extractOpenAiMessageText(payload: unknown): string {
     throw new Error(msg);
   }
 
-  const content = rec?.choices?.[0]?.message?.content;
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-          return (part as { text: string }).text;
-        }
-        return "";
-      })
-      .join("");
+  const readParts = (rawContent: unknown): string => {
+    if (typeof rawContent === "string") return rawContent;
+    if (Array.isArray(rawContent)) {
+      return rawContent
+        .map((part) => {
+          if (typeof part === "string") return part;
+          if (!part || typeof part !== "object") return "";
+          const p = part as { text?: unknown; content?: unknown; json?: unknown };
+          if (typeof p.text === "string") return p.text;
+          if (p.text && typeof p.text === "object" && typeof (p.text as { value?: unknown }).value === "string") {
+            return (p.text as { value: string }).value;
+          }
+          if (typeof p.content === "string") return p.content;
+          if (p.json && typeof p.json === "object") return JSON.stringify(p.json);
+          return "";
+        })
+        .join("");
+    }
+    if (rawContent && typeof rawContent === "object") {
+      return JSON.stringify(rawContent);
+    }
+    return "";
+  };
+
+  const firstChoice = rec?.choices?.[0];
+  const msg = firstChoice?.message;
+
+  const directText = readParts(msg?.content);
+  if (directText.trim()) return directText;
+
+  if (msg?.parsed && typeof msg.parsed === "object") {
+    return JSON.stringify(msg.parsed);
   }
-  if (typeof rec?.choices?.[0]?.text === "string") {
-    return rec.choices[0].text;
+
+  const toolArgs = msg?.tool_calls?.[0]?.function?.arguments;
+  if (typeof toolArgs === "string" && toolArgs.trim()) {
+    return toolArgs;
   }
-  return "";
+
+  const fnArgs = msg?.function_call?.arguments;
+  if (typeof fnArgs === "string" && fnArgs.trim()) {
+    return fnArgs;
+  }
+
+  const deltaText = readParts(firstChoice?.delta?.content);
+  if (deltaText.trim()) return deltaText;
+
+  if (typeof firstChoice?.text === "string" && firstChoice.text.trim()) {
+    return firstChoice.text;
+  }
+
+  if (typeof rec?.output_text === "string" && rec.output_text.trim()) {
+    return rec.output_text;
+  }
+
+  if (Array.isArray(rec?.output)) {
+    const responsesOut = rec.output
+      .map((item) => readParts(item?.content))
+      .join("")
+      .trim();
+    if (responsesOut) return responsesOut;
+  }
+
+  // Last resort for OpenAI-compatible reasoning proxies that emit JSON inside reasoning fields
+  const reasoningFallback =
+    typeof msg?.reasoning_content === "string"
+      ? msg.reasoning_content
+      : typeof msg?.reasoning === "string"
+        ? msg.reasoning
+        : "";
+  if (reasoningFallback.trim() && repairAndParseJsonObject(reasoningFallback)) {
+    return reasoningFallback;
+  }
+
+  return directText;
 }
 
 function extractAnthropicMessageText(payload: unknown): string {
@@ -378,6 +450,7 @@ async function sendOpenAiChatRequest(params: {
   prompt: string;
   level?: ReasoningLevel;
   timeoutMs?: number;
+  disableJsonFormat?: boolean;
   isAborted?: () => boolean;
 }): Promise<Response> {
   const isReasoningModel = /(?:^|\/)(?:o1|o3|o4|gpt-5)/i.test(params.model);
@@ -386,21 +459,26 @@ async function sendOpenAiChatRequest(params: {
   type TokenMode = "max_completion_tokens" | "max_tokens" | "none";
 
   // Always use fast json_object (never slow strict:true CFG compilation) and non-streaming requests
-  let formatMode: FormatMode = "json_object";
+  let formatMode: FormatMode = params.disableJsonFormat ? "none" : "json_object";
   let tokenMode: TokenMode = isReasoningModel ? "max_completion_tokens" : "max_tokens";
   let tokenLimit = 16384;
   let includeReasoningEffort = isReasoningModel && !/(?:^|\/)o1-(?:mini|preview)/i.test(params.model);
+  let mergeSystemIntoUser = false;
   const timeoutMs = params.timeoutMs ?? 180_000;
   const isAborted = params.isAborted ?? (() => false);
 
   const doRequest = () => {
+    const messages = mergeSystemIntoUser
+      ? [{ role: "user", content: `${params.fullSystem}\n\n${params.prompt}` }]
+      : [
+          { role: "system", content: params.fullSystem },
+          { role: "user", content: params.prompt },
+        ];
+
     const body: Record<string, unknown> = {
       model: params.model,
       stream: false,
-      messages: [
-        { role: "system", content: params.fullSystem },
-        { role: "user", content: params.prompt },
-      ],
+      messages,
     };
     if (tokenMode === "max_completion_tokens") {
       body.max_completion_tokens = tokenLimit;
@@ -446,7 +524,9 @@ async function sendOpenAiChatRequest(params: {
       changed = true;
     }
     if (
-      /4096|less than or equal|maximum context length|max_tokens.*too large/i.test(errText) &&
+      /4096|less than or equal|maximum context length|at most \d+|(?:max_tokens|max_completion_tokens).*too large/i.test(
+        errText
+      ) &&
       tokenLimit > 4096
     ) {
       tokenLimit = 4096;
@@ -465,6 +545,13 @@ async function sendOpenAiChatRequest(params: {
       formatMode === "json_object"
     ) {
       formatMode = "none";
+      changed = true;
+    }
+    if (
+      /(?:role|system).*not supported|does not support.*system/i.test(errText) &&
+      !mergeSystemIntoUser
+    ) {
+      mergeSystemIntoUser = true;
       changed = true;
     }
 
@@ -700,7 +787,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
           extracted = await runGeminiInteractions(
             "gemini-3.5-flash-lite",
             false,
-            Math.min(requestTimeoutMs, 60_000)
+            Math.min(requestTimeoutMs, 45_000)
           );
         } catch (secondaryErr) {
           if (isAborted() || !isTransientGeminiFailoverError(secondaryErr)) {
@@ -723,15 +810,19 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         extracted = await runGeminiInteractions(
           "gemini-3.5-flash-lite",
           false,
-          Math.min(requestTimeoutMs, 60_000)
+          Math.min(requestTimeoutMs, 45_000)
         );
       }
     }
 
     if (extracted) {
       onTextChunk(extracted);
+      return extracted;
     }
-    return extracted;
+    if (isAborted()) return "";
+    throw new Error(
+      `مدل جمینای (${execConfig.model}) پاسخ متنی خالی برگرداند. لطفاً دوباره تلاش کنید یا مدل دیگری را امتحان کنید.`
+    );
   }
 
   if (!execConfig.apiKey) {
@@ -744,7 +835,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     onStartThinking();
     onStatusHint?.(`در حال ارسال درخواست مستقیم به OpenAI (${execConfig.model})...`);
 
-    const executeOpenAiOnce = async (activePrompt: string) => {
+    const executeOpenAiOnce = async (activePrompt: string, disableJsonFormat = false) => {
       const res = await sendOpenAiChatRequest({
         baseUrl: execConfig.baseUrl,
         apiKey: execConfig.apiKey!,
@@ -753,6 +844,7 @@ export async function streamProjectAnalysisAcrossProviders(params: {
         prompt: activePrompt,
         level,
         timeoutMs: requestTimeoutMs,
+        disableJsonFormat,
         isAborted,
       });
 
@@ -768,22 +860,43 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       return {
         text: extractOpenAiMessageText(parsedPayload),
         finishReason,
+        choicesCount: Array.isArray(parsedPayload?.choices) ? parsedPayload.choices.length : 0,
       };
     };
 
-    const firstPass = await executeOpenAiOnce(prompt);
+    const firstPass = await executeOpenAiOnce(prompt, false);
     let accumulated = firstPass.text;
     let finishReason = firstPass.finishReason;
+    let choicesCount = firstPass.choicesCount;
     let repairedObj = repairAndParseJsonObject(accumulated);
 
-    if (!repairedObj && !isAborted() && (finishReason === "length" || accumulated.trim().length > 0)) {
-      onStatusHint?.("در حال تکمیل و فشرده‌سازی خروجی JSON از OpenAI...");
-      const recoveryPrompt = `${prompt}\n\nهشدار مهم: پاسخ قبلی به‌علت طولانی بودن ناقص ماند. لطفاً تمام خروجی را در یک شیء JSON معتبر، کامل و کمی فشرده‌تر برگردان تا ساختار JSON تا انتها بسته شود.`;
-      const secondPass = await executeOpenAiOnce(recoveryPrompt);
-      if (secondPass.text) {
-        accumulated = secondPass.text;
-        finishReason = secondPass.finishReason;
-        repairedObj = repairAndParseJsonObject(accumulated);
+    if (finishReason === "content_filter" && !accumulated.trim()) {
+      throw new Error(
+        `مدل OpenAI (${execConfig.model}) به‌دلیل فیلتر محتوا (content_filter) پاسخی برنگرداند. لطفاً مدل دیگری انتخاب کنید یا دوباره تلاش کنید.`
+      );
+    }
+
+    if (!repairedObj && !isAborted()) {
+      if (finishReason === "length" || accumulated.trim().length > 0) {
+        onStatusHint?.("در حال تکمیل و فشرده‌سازی خروجی JSON از OpenAI...");
+        const recoveryPrompt = `${prompt}\n\nهشدار مهم: پاسخ قبلی به‌علت طولانی بودن ناقص ماند. لطفاً تمام خروجی را در یک شیء JSON معتبر، کامل و کمی فشرده‌تر برگردان تا ساختار JSON تا انتها بسته شود.`;
+        const secondPass = await executeOpenAiOnce(recoveryPrompt, false);
+        if (secondPass.text) {
+          accumulated = secondPass.text;
+          finishReason = secondPass.finishReason;
+          choicesCount = secondPass.choicesCount;
+          repairedObj = repairAndParseJsonObject(accumulated);
+        }
+      } else {
+        onStatusHint?.("پاسخ اولیه OpenAI خالی بود؛ در حال ارسال درخواست سازگارتر...");
+        const fallbackPrompt = `${prompt}\n\nتوجه: خروجی را فقط به شکل یک شیء JSON کامل و معتبر (شروع با { و پایان با }) داخل متن پاسخ بنویس.`;
+        const secondPass = await executeOpenAiOnce(fallbackPrompt, true);
+        if (secondPass.text) {
+          accumulated = secondPass.text;
+          finishReason = secondPass.finishReason;
+          choicesCount = secondPass.choicesCount;
+          repairedObj = repairAndParseJsonObject(accumulated);
+        }
       }
     }
 
@@ -799,7 +912,11 @@ export async function streamProjectAnalysisAcrossProviders(params: {
           "مدل OpenAI سقف توکن خود را صرف استدلال کرد و متن خروجی تولید نشد. لطفاً پلن سریع‌تر یا مدل دیگری انتخاب کنید."
         );
       }
-      return "";
+      if (isAborted()) return "";
+      const detail = finishReason ? `finish_reason=${finishReason}` : `choices=${choicesCount}`;
+      throw new Error(
+        `مدل OpenAI (${execConfig.model}) پاسخ متنی خالی برگرداند (${detail}). لطفاً مدل دیگری انتخاب کنید یا دوباره تلاش کنید.`
+      );
     }
 
     const detail =
@@ -856,7 +973,11 @@ export async function streamProjectAnalysisAcrossProviders(params: {
   }
 
   if (!accumulated.trim()) {
-    return "";
+    if (isAborted()) return "";
+    const detail = stopReason ? `stop_reason=${stopReason}` : "empty content";
+    throw new Error(
+      `مدل Anthropic (${execConfig.model}) پاسخ متنی خالی برگرداند (${detail}). لطفاً دوباره تلاش کنید یا مدل دیگری انتخاب کنید.`
+    );
   }
 
   const detail =
