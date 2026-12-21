@@ -51,3 +51,62 @@ test('collectFeatureSourceContext prioritizes entryFile and involvedFiles and en
   assert.ok(entryLines.length <= 220);
   assert.match(entryLines[0], /^1: /);
 });
+
+test('extractSymbolAnchoredLines centers on deep symbol declarations in large files', async () => {
+  const { extractSymbolAnchoredLines, collectFeatureSourceContextAsync } = await import(
+    './projectFolderReader'
+  );
+
+  const lines = Array.from({ length: 1000 }, (_, i) =>
+    i === 0
+      ? `import { db } from './db';`
+      : i === 719
+        ? `export async function handleCheckoutPayment(orderId: string) {`
+        : i === 720
+          ? `  return db.orders.charge(orderId);`
+          : `const filler_${i + 1} = ${i + 1};`
+  );
+  const content = lines.join('\n');
+
+  const slice = extractSymbolAnchoredLines(content, ['handleCheckoutPayment'], 80);
+  assert.match(slice, /^1: import \{ db \}/);
+  assert.match(slice, /omitted/);
+  assert.match(slice, /720: export async function handleCheckoutPayment/);
+
+  // Lazy File handle loading only reads requested files and caches them in sourceFiles
+  const sourceFiles = new Map<string, string>();
+  const handles = new Map<string, File>();
+  let extraReadCount = 0;
+  handles.set('src/checkout.ts', {
+    text: async () => content,
+  } as unknown as File);
+  handles.set('src/unused.ts', {
+    text: async () => {
+      extraReadCount += 1;
+      return 'unused';
+    },
+  } as unknown as File);
+
+  const ctx = await collectFeatureSourceContextAsync(
+    [{ id: 'n1', label: 'handleCheckoutPayment', source_file: 'src/checkout.ts', community: 0 }],
+    {
+      id: 'checkout',
+      title: 'پرداخت',
+      summary: '',
+      category: 'پرداخت',
+      entryNodeId: 'n1',
+      entryFile: 'src/checkout.ts',
+      involvedNodeIds: ['n1'],
+      involvedFiles: [],
+      outcomeSummary: '',
+    },
+    sourceFiles,
+    handles,
+    { maxFiles: 3, maxTotalChars: 12_000 }
+  );
+
+  assert.equal(extraReadCount, 0);
+  assert.equal(sourceFiles.has('src/checkout.ts'), true);
+  assert.equal(sourceFiles.has('src/unused.ts'), false);
+  assert.match(ctx['src/checkout.ts'], /720: export async function handleCheckoutPayment/);
+});

@@ -10,6 +10,11 @@ export interface ReasoningPlan {
   maxRankedFiles: number;
   maxKeyEdges: number;
   maxIndexedSamples: number;
+  maxSymbolsPerFile: number;
+  maxCommunities: number;
+  maxCommunitySamples: number;
+  maxSummaryLines: number;
+  maxDigestChars: number;
   storyWordRange: string;
   chaptersRange: string;
   featuresRange: string;
@@ -28,6 +33,11 @@ export const REASONING_PLANS: Record<ReasoningLevel, ReasoningPlan> = {
     maxRankedFiles: 35,
     maxKeyEdges: 70,
     maxIndexedSamples: 45,
+    maxSymbolsPerFile: 5,
+    maxCommunities: 12,
+    maxCommunitySamples: 6,
+    maxSummaryLines: 6,
+    maxDigestChars: 16_000,
     storyWordRange: '۱۲۰ تا ۱۶۰ کلمه',
     chaptersRange: '۳ فصل کوتاه',
     featuresRange: '۴ تا ۶ قابلیت اصلی',
@@ -44,6 +54,11 @@ export const REASONING_PLANS: Record<ReasoningLevel, ReasoningPlan> = {
     maxRankedFiles: 65,
     maxKeyEdges: 140,
     maxIndexedSamples: 90,
+    maxSymbolsPerFile: 6,
+    maxCommunities: 16,
+    maxCommunitySamples: 8,
+    maxSummaryLines: 8,
+    maxDigestChars: 28_000,
     storyWordRange: '۱۸۰ تا ۲۶۰ کلمه',
     chaptersRange: '۳ تا ۵ فصل',
     featuresRange: '۶ تا ۱۰ قابلیت کلیدی',
@@ -60,6 +75,11 @@ export const REASONING_PLANS: Record<ReasoningLevel, ReasoningPlan> = {
     maxRankedFiles: 95,
     maxKeyEdges: 210,
     maxIndexedSamples: 130,
+    maxSymbolsPerFile: 8,
+    maxCommunities: 20,
+    maxCommunitySamples: 10,
+    maxSummaryLines: 10,
+    maxDigestChars: 42_000,
     storyWordRange: '۲۵۰ تا ۳۴۰ کلمه',
     chaptersRange: '۴ تا ۶ فصل جامع',
     featuresRange: '۸ تا ۱۲ قابلیت دقیق',

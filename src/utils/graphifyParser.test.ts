@@ -90,3 +90,40 @@ test('extractFeatureSubgraph never includes node_modules nodes even if reference
   );
   assert.deepEqual(sub.edges, [{ from: 'src_main', to: 'src_auth', label: 'calls' }]);
 });
+
+test('buildProjectDigestForAI deprioritizes test/generated noise files and caps oversized report sections', () => {
+  const nodes = [
+    { id: 'route_login', label: 'login', source_file: 'src/routes/auth.ts', community: 0, degree: 6 },
+    { id: 'util_page', label: 'paginate', source_file: 'src/utils/pagination.ts', community: 0, degree: 4 },
+    { id: 'test_auth', label: 'testLogin', source_file: 'src/routes/__tests__/auth.test.ts', community: 0, degree: 80 },
+    { id: 'gen_types', label: 'Generated', source_file: 'src/api/schema.generated.ts', community: 0, degree: 90 },
+  ];
+  const hugeReport = {
+    projectName: 'big-app',
+    date: '2026-12-21',
+    summaryLines: Array.from({ length: 20 }, (_, i) => `Summary line ${i}`),
+    godNodes: [],
+    communities: Array.from({ length: 30 }, (_, i) => ({
+      cid: i,
+      title: `Comm ${i}`,
+      nodeCount: 50,
+      sampleNodes: Array.from({ length: 25 }, (__, j) => `sym_${i}_${j}`),
+    })),
+    surprisingConnections: [],
+    rawMarkdown: '',
+  };
+
+  const digest = buildProjectDigestForAI(
+    { nodes, edges: [], legend: [], report: hugeReport },
+    ['src/routes/auth.ts', 'src/utils/pagination.ts', 'src/routes/__tests__/auth.test.ts'],
+    'low'
+  );
+
+  // Real route must outrank pagination (no false 'page' substring boost) AND outrank high-degree test/generated files
+  assert.equal(digest.rankedFiles[0].file, 'src/routes/auth.ts');
+  assert.equal(digest.rankedFiles[1].file, 'src/utils/pagination.ts');
+  assert.ok(digest.summaryLines.length <= 6);
+  assert.ok(digest.communities.length <= 12);
+  assert.ok(digest.communities.every((c) => c.sampleNodes.length <= 6));
+  assert.ok(JSON.stringify(digest).length <= 16_000);
+});

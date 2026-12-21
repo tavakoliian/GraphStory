@@ -18,9 +18,9 @@ import {
 } from 'lucide-react';
 import {
   HEAVY_FOLDER_WARNING_EXAMPLES,
+  buildNodeCheckStateMap,
   computeTreeSelectionStats,
   filterTreeByQuery,
-  getNodeCheckState,
   setAllToggleableSelection,
   toggleTreeNodeSelection,
   type FileTreeNode,
@@ -124,26 +124,33 @@ const TriCheckbox: React.FC<TriCheckboxProps> = ({
 interface TreeRowProps {
   node: FileTreeNode;
   depth: number;
-  excludedPaths: Set<string>;
+  checkStateMap: Map<string, NodeCheckState>;
   expandedDirs: Set<string>;
   forceExpand: boolean;
+  renderChildren?: boolean;
   onToggleExpand: (path: string) => void;
   onToggleCheck: (node: FileTreeNode) => void;
 }
 
+const VIRTUALIZE_THRESHOLD = 250;
+const VIRTUAL_ROW_HEIGHT = 34;
+const VIRTUAL_OVERSCAN = 12;
+
 const TreeRow: React.FC<TreeRowProps> = ({
   node,
   depth,
-  excludedPaths,
+  checkStateMap,
   expandedDirs,
   forceExpand,
+  renderChildren = true,
   onToggleExpand,
   onToggleCheck,
 }) => {
   const isFolder = node.kind === 'folder';
   const hasVisibleChildren = isFolder && !node.isCollapsedIgnoredDir && node.children.length > 0;
   const isExpanded = hasVisibleChildren && (forceExpand || expandedDirs.has(node.path));
-  const checkState = getNodeCheckState(node, excludedPaths);
+  const checkState: NodeCheckState =
+    checkStateMap.get(node.path) ?? (node.isRequired ? 'checked' : 'unchecked');
   const isDisabled = node.isRequired || node.isAutoLockedIgnore;
   const isMuted = checkState === 'unchecked' || node.isAutoLockedIgnore;
 
@@ -281,8 +288,8 @@ const TreeRow: React.FC<TreeRowProps> = ({
         </div>
       </div>
 
-      {/* Children with crisp vertical hierarchy line */}
-      {isExpanded && hasVisibleChildren && (
+      {/* Children with crisp vertical hierarchy line (only in non-virtualized mode) */}
+      {renderChildren && isExpanded && hasVisibleChildren && (
         <div
           className="relative mr-3 border-r border-slate-200/90 dark:border-slate-800 space-y-0.5 mt-0.5"
         >
@@ -291,9 +298,10 @@ const TreeRow: React.FC<TreeRowProps> = ({
               key={child.id}
               node={child}
               depth={depth + 1}
-              excludedPaths={excludedPaths}
+              checkStateMap={checkStateMap}
               expandedDirs={expandedDirs}
               forceExpand={forceExpand}
+              renderChildren={true}
               onToggleExpand={onToggleExpand}
               onToggleCheck={onToggleCheck}
             />
@@ -314,6 +322,9 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
   onCancel,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [scrollTop, setScrollTop] = useState(0);
+  const treeContainerRef = useRef<HTMLDivElement | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => {
     const initial = new Set<string>();
     for (const root of staged.fileTree) {
@@ -323,6 +334,15 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
     }
     return initial;
   });
+
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(searchQuery), 150);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   // Reset expanded dirs whenever a new folder is staged
   useEffect(() => {
@@ -334,6 +354,9 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
     }
     setExpandedDirs(initial);
     setSearchQuery('');
+    setDebouncedQuery('');
+    setScrollTop(0);
+    if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
   }, [staged]);
 
   const allFolderPaths = useMemo(() => {
@@ -351,9 +374,33 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
   }, [staged.fileTree]);
 
   const visibleTree = useMemo(
-    () => filterTreeByQuery(staged.fileTree, searchQuery),
-    [staged.fileTree, searchQuery]
+    () => filterTreeByQuery(staged.fileTree, debouncedQuery),
+    [staged.fileTree, debouncedQuery]
   );
+
+  const checkStateMap = useMemo(
+    () => buildNodeCheckStateMap(staged.fileTree, excludedPaths),
+    [staged.fileTree, excludedPaths]
+  );
+
+  const forceExpand = Boolean(debouncedQuery.trim());
+
+  const flatVisibleRows = useMemo(() => {
+    const rows: Array<{ node: FileTreeNode; depth: number }> = [];
+    const walk = (nodes: FileTreeNode[], depth: number) => {
+      for (const n of nodes) {
+        rows.push({ node: n, depth });
+        const hasKids = n.kind === 'folder' && !n.isCollapsedIgnoredDir && n.children.length > 0;
+        if (hasKids && (forceExpand || expandedDirs.has(n.path))) {
+          walk(n.children, depth + 1);
+        }
+      }
+    };
+    walk(visibleTree, 0);
+    return rows;
+  }, [visibleTree, expandedDirs, forceExpand]);
+
+  const useVirtualization = flatVisibleRows.length > VIRTUALIZE_THRESHOLD;
 
   const stats = useMemo(
     () => computeTreeSelectionStats(staged.fileTree, excludedPaths),
@@ -370,7 +417,7 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
   };
 
   const handleToggleCheck = (node: FileTreeNode) => {
-    const next = toggleTreeNodeSelection(node, excludedPaths);
+    const next = toggleTreeNodeSelection(node, excludedPaths, staged.fileTree);
     onChangeExcludedPaths(next);
   };
 
@@ -380,6 +427,8 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
 
   const handleCollapseAll = () => {
     setExpandedDirs(new Set());
+    setScrollTop(0);
+    if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
   };
 
   const allExpanded = allFolderPaths.length > 0 && expandedDirs.size >= allFolderPaths.length;
@@ -559,25 +608,70 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
         </div>
       </div>
 
-      {/* Scrollable Hierarchical Tree */}
+      {/* Scrollable Hierarchical Tree (auto-virtualizes above 250 expanded rows) */}
       <div
+        ref={treeContainerRef}
         role="tree"
         aria-label="درخت فایل‌ها و پوشه‌های پروژه"
+        onScroll={(e) => {
+          if (useVirtualization) {
+            setScrollTop(e.currentTarget.scrollTop);
+          }
+        }}
         className="mx-5 mb-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/50 max-h-[430px] overflow-y-auto p-2 space-y-0.5"
       >
         {visibleTree.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
             موردی مطابق جستجوی «{searchQuery}» یافت نشد.
           </div>
+        ) : useVirtualization ? (
+          (() => {
+            const totalHeight = flatVisibleRows.length * VIRTUAL_ROW_HEIGHT;
+            const viewportHeight = 430;
+            const startIdx = Math.max(
+              0,
+              Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN
+            );
+            const endIdx = Math.min(
+              flatVisibleRows.length,
+              Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN
+            );
+            const slice = flatVisibleRows.slice(startIdx, endIdx);
+            return (
+              <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+                <div
+                  style={{
+                    transform: `translateY(${startIdx * VIRTUAL_ROW_HEIGHT}px)`,
+                  }}
+                >
+                  {slice.map(({ node, depth }) => (
+                    <div key={node.id} style={{ height: `${VIRTUAL_ROW_HEIGHT}px` }}>
+                      <TreeRow
+                        node={node}
+                        depth={depth}
+                        checkStateMap={checkStateMap}
+                        expandedDirs={expandedDirs}
+                        forceExpand={forceExpand}
+                        renderChildren={false}
+                        onToggleExpand={handleToggleExpand}
+                        onToggleCheck={handleToggleCheck}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()
         ) : (
           visibleTree.map((node) => (
             <TreeRow
               key={node.id}
               node={node}
               depth={0}
-              excludedPaths={excludedPaths}
+              checkStateMap={checkStateMap}
               expandedDirs={expandedDirs}
-              forceExpand={Boolean(searchQuery.trim())}
+              forceExpand={forceExpand}
+              renderChildren={true}
               onToggleExpand={handleToggleExpand}
               onToggleCheck={handleToggleCheck}
             />

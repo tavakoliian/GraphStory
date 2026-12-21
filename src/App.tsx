@@ -16,6 +16,7 @@ import {
   type StoredProviderDrafts,
 } from './utils/aiProviderSettings';
 import type { ReasoningLevel } from './utils/reasoningPlans';
+import { resolveVoiceForProvider } from './utils/voiceOptions';
 import {
   INITIAL_AI_PROGRESS,
   INITIAL_UPLOAD_PROGRESS,
@@ -28,6 +29,11 @@ import {
   measureUploadSpeedBps,
   uploadProjectDigestWithProgress,
 } from './utils/uploadClient';
+import {
+  buildAnalysisCacheKey,
+  getCachedProjectAnalysis,
+  setCachedProjectAnalysis,
+} from './utils/projectCache';
 import {
   applyThemeToDocument,
   loadInitialTheme,
@@ -44,6 +50,7 @@ import { FeatureWalkthroughStudio } from './components/FeatureWalkthroughStudio'
 export default function App() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const pipelineRunningRef = useRef(false);
+  const analysisAbortRef = useRef<AbortController | null>(null);
 
   const [activeTab, setActiveTab] = useState<StudioTab>('opener');
   const [bundle, setBundle] = useState<LoadedProjectBundle | null>(null);
@@ -166,28 +173,59 @@ export default function App() {
         latestState = { ...latestState, uploadSpeedBps: upSpeed };
       }
 
-      const digest = buildProjectDigestForAI(
-        loaded.graph,
-        Array.from(loaded.sourceFiles.keys()),
-        selectedLevel
-      );
+      const analysisCacheKey = loaded.cacheFingerprint
+        ? buildAnalysisCacheKey({
+            fingerprint: loaded.cacheFingerprint,
+            provider: activeProviderConfig.provider,
+            baseUrl: activeProviderConfig.baseUrl,
+            model: activeProviderConfig.model,
+            reasoningLevel: selectedLevel,
+            hasSourceCode: loaded.hasSourceCode,
+          })
+        : null;
 
-      const data = await uploadProjectDigestWithProgress(
-        {
-          digest,
-          hasSourceCode: loaded.hasSourceCode,
-          reasoningLevel: selectedLevel,
-          providerConfig: activeProviderConfig,
-        },
-        latestState,
-        (nextState) => {
-          latestState = nextState;
-          setUploadProgress(nextState);
-        },
-        (nextAi) => {
-          setAiProgress(nextAi);
+      let data = analysisCacheKey ? await getCachedProjectAnalysis(analysisCacheKey) : null;
+      if (data) {
+        latestState = { ...latestState, stage: 'done', percent: 100 };
+        setUploadProgress(latestState);
+        setAiProgress({
+          ...INITIAL_AI_PROGRESS,
+          phase: 'done',
+          percent: 100,
+          statusHint: 'نتیجه تحلیل ذخیره‌شده محلی با سرعت بالا بازیابی شد.',
+        });
+      } else {
+        const digest = buildProjectDigestForAI(
+          loaded.graph,
+          loaded.indexedFilePaths ?? Array.from(loaded.sourceFiles.keys()),
+          selectedLevel
+        );
+
+        const controller = new AbortController();
+        analysisAbortRef.current = controller;
+
+        data = await uploadProjectDigestWithProgress(
+          {
+            digest,
+            hasSourceCode: loaded.hasSourceCode,
+            reasoningLevel: selectedLevel,
+            providerConfig: activeProviderConfig,
+          },
+          latestState,
+          (nextState) => {
+            latestState = nextState;
+            setUploadProgress(nextState);
+          },
+          (nextAi) => {
+            setAiProgress(nextAi);
+          },
+          controller.signal
+        );
+
+        if (analysisCacheKey) {
+          void setCachedProjectAnalysis(analysisCacheKey, data);
         }
-      );
+      }
 
       setBundle(loaded);
       setAnalysis(data);
@@ -201,9 +239,14 @@ export default function App() {
       setErrorMessage(err instanceof Error ? err.message : 'خطا در خواندن یا تحلیل پوشه پروژه');
       setActiveTab('opener');
     } finally {
+      analysisAbortRef.current = null;
       pipelineRunningRef.current = false;
       setIsLoading(false);
     }
+  };
+
+  const handleCancelAnalysis = () => {
+    analysisAbortRef.current?.abort();
   };
 
   const handleCancelStagedProject = () => {
@@ -267,12 +310,14 @@ export default function App() {
           onChangeExcludedPaths={setExcludedPaths}
           onStartStagedAnalysis={handleStartStagedAnalysis}
           onCancelStagedProject={handleCancelStagedProject}
+          onCancelAnalysis={handleCancelAnalysis}
         />
       ) : activeTab === 'overview' ? (
         <OverviewStoryPlayer
           bundle={bundle}
           analysis={analysis}
-          voice={voice}
+          voice={resolveVoiceForProvider(voice, activeProviderConfig.provider)}
+          providerConfig={activeProviderConfig}
           geminiApiKey={providerDrafts.configs.gemini.apiKey}
           onChangeVoice={setVoice}
           onGoToFeatures={() => setActiveTab('walkthrough')}
@@ -281,7 +326,7 @@ export default function App() {
         <FeatureWalkthroughStudio
           bundle={bundle}
           analysis={analysis}
-          voice={voice}
+          voice={resolveVoiceForProvider(voice, activeProviderConfig.provider)}
           reasoningLevel={reasoningLevel}
           providerConfig={activeProviderConfig}
           geminiApiKey={providerDrafts.configs.gemini.apiKey}
@@ -301,6 +346,7 @@ export default function App() {
           setProviderDrafts(nextDrafts);
           saveProviderDrafts(nextDrafts);
           setVerifiedModelsByProvider(nextModels);
+          setVoice((prev) => resolveVoiceForProvider(prev, nextDrafts.activeProvider));
         }}
       />
     </div>

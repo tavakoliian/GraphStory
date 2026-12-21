@@ -1,6 +1,7 @@
 import type { ProjectAnalysisResponse } from '../types/graphify';
 import type { AiProviderConfig } from './aiProviderSettings';
 import type { ReasoningLevel } from './reasoningPlans';
+import { maybeCompressJsonPayload } from './compression';
 import {
   INITIAL_AI_PROGRESS,
   calculateTransferSpeedBps,
@@ -46,7 +47,119 @@ export async function measureUploadSpeedBps(): Promise<number> {
   }
 }
 
-export function uploadProjectDigestWithProgress(
+interface JobStatusPayload {
+  jobId?: string;
+  status?: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  mode?: 'direct' | 'map-reduce';
+  totalChunks?: number;
+  completedChunks?: number;
+  progress?: AiAnalysisProgressState;
+  result?: ProjectAnalysisResponse;
+  error?: string;
+}
+
+const POLL_INTERVAL_MS = 1_000;
+const MAX_POLL_DURATION_MS = 8 * 60 * 1_000; // 8 minutes safely across multi-chunk monorepos
+const MAX_CONSECUTIVE_POLL_ERRORS = 6;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+async function pollAnalysisJob(params: {
+  jobId: string;
+  providerLabel: string;
+  onAiProgress: (next: AiAnalysisProgressState) => void;
+  onUploadDownloadStats: (bytes: number, speedBps: number) => void;
+  signal?: AbortSignal;
+}): Promise<ProjectAnalysisResponse> {
+  const { jobId, providerLabel, onAiProgress, onUploadDownloadStats, signal } = params;
+  const startedAt = performance.now();
+  let consecutiveErrors = 0;
+  let totalDownloadedBytes = 0;
+
+  while (performance.now() - startedAt < MAX_POLL_DURATION_MS) {
+    if (signal?.aborted) {
+      void fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(
+        () => {}
+      );
+      throw new Error('تحلیل پروژه توسط کاربر لغو شد.');
+    }
+    try {
+      const reqStart = performance.now();
+      const res = await fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}`, {
+        cache: 'no-store',
+        signal,
+      });
+      const text = await res.text();
+      totalDownloadedBytes += text.length;
+      const elapsedMs = Math.max(10, performance.now() - reqStart);
+      onUploadDownloadStats(totalDownloadedBytes, calculateTransferSpeedBps(text.length, elapsedMs));
+
+      if (res.status === 404) {
+        throw new Error(`شناسه پردازش ${providerLabel} منقضی شد. لطفاً دوباره تلاش کنید.`);
+      }
+      if (!res.ok) {
+        throw new Error(`POLL_HTTP_${res.status}`);
+      }
+
+      const data = JSON.parse(text) as JobStatusPayload;
+      consecutiveErrors = 0;
+
+      if (data.progress) {
+        onAiProgress(data.progress);
+      }
+
+      if (data.status === 'done' && data.result) {
+        onAiProgress({
+          ...(data.progress ?? INITIAL_AI_PROGRESS),
+          phase: 'done',
+          percent: 100,
+        });
+        return data.result;
+      }
+
+      if (data.status === 'error' || data.status === 'cancelled') {
+        throw new Error(data.error || `خطا در تحلیل گراف پروژه با ${providerLabel}`);
+      }
+    } catch (err) {
+      if (signal?.aborted) {
+        void fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(
+          () => {}
+        );
+        throw new Error('تحلیل پروژه توسط کاربر لغو شد.');
+      }
+      const msg = err instanceof Error ? err.message : '';
+      // Re-throw terminal job/server errors immediately
+      if (
+        msg &&
+        !msg.startsWith('POLL_HTTP_') &&
+        !/failed to fetch|networkerror|load failed|json/i.test(msg)
+      ) {
+        throw err;
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+        throw new Error(
+          `ارتباط با سرور برای دریافت نتیجه ${providerLabel} چند بار متوالی قطع شد. لطفاً اینترنت خود را بررسی کرده و دوباره تلاش کنید.`
+        );
+      }
+    }
+
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  void fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(
+    () => {}
+  );
+  throw new Error(
+    `زمان انتظار برای تکمیل تحلیل پروژه با ${providerLabel} به پایان رسید. لطفاً پلن سریع‌تر یا مدل دیگری انتخاب کنید.`
+  );
+}
+
+export async function uploadProjectDigestWithProgress(
   payloadObject: {
     digest: unknown;
     hasSourceCode: boolean;
@@ -55,10 +168,12 @@ export function uploadProjectDigestWithProgress(
   },
   initialState: UploadProgressState,
   onUploadProgress: (next: UploadProgressState) => void,
-  onAiProgress: (next: AiAnalysisProgressState) => void
+  onAiProgress: (next: AiAnalysisProgressState) => void,
+  signal?: AbortSignal
 ): Promise<ProjectAnalysisResponse> {
   const payloadString = JSON.stringify(payloadObject);
-  const payloadTotalBytes = new Blob([payloadString]).size;
+  const encoded = await maybeCompressJsonPayload(payloadString);
+  const payloadTotalBytes = encoded.byteLength;
   const providerLabel =
     payloadObject.providerConfig?.provider === 'openai'
       ? 'OpenAI'
@@ -66,87 +181,33 @@ export function uploadProjectDigestWithProgress(
         ? 'Anthropic'
         : 'جمینای';
 
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/analyze-project', true);
-    xhr.timeout = 290_000;
-    xhr.setRequestHeader('Content-Type', 'application/json');
+  let currentState: UploadProgressState = {
+    ...initialState,
+    stage: 'uploading',
+    percent: 30,
+    uploadPercent: 0,
+    uploadedBytes: 0,
+    totalUploadBytes: payloadTotalBytes,
+    remainingUploadBytes: payloadTotalBytes,
+    etaSeconds: null,
+  };
+  onUploadProgress(currentState);
 
-    let currentState: UploadProgressState = {
-      ...initialState,
-      stage: 'uploading',
-      percent: 30,
-      uploadPercent: 0,
-      uploadedBytes: 0,
-      totalUploadBytes: payloadTotalBytes,
-      remainingUploadBytes: payloadTotalBytes,
-      etaSeconds: null,
-    };
+  const emitUpload = (patch: Partial<UploadProgressState>) => {
+    currentState = { ...currentState, ...patch };
     onUploadProgress(currentState);
+  };
 
-    let currentAi: AiAnalysisProgressState = { ...INITIAL_AI_PROGRESS };
+  const jobInit = await new Promise<JobStatusPayload>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/analyze-jobs', true);
+    xhr.timeout = 90_000;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    if (encoded.compressed) {
+      xhr.setRequestHeader('Content-Encoding', 'gzip');
+    }
+
     const uploadStartedAt = performance.now();
-    let downloadStartedAt: number | null = null;
-    let processedOffset = 0;
-    let lineBuffer = '';
-    let finalResult: ProjectAnalysisResponse | null = null;
-    let streamError: string | null = null;
-
-    const emitUpload = (patch: Partial<UploadProgressState>) => {
-      currentState = { ...currentState, ...patch };
-      onUploadProgress(currentState);
-    };
-
-    const emitAi = (next: AiAnalysisProgressState) => {
-      currentAi = next;
-      onAiProgress(currentAi);
-    };
-
-    const processStreamText = (flushAll = false) => {
-      const responseText = xhr.responseText || '';
-      if (responseText.length > processedOffset) {
-        lineBuffer += responseText.slice(processedOffset);
-        processedOffset = responseText.length;
-      }
-
-      const lines = lineBuffer.split('\n');
-      if (!flushAll) {
-        lineBuffer = lines.pop() ?? '';
-      } else {
-        lineBuffer = '';
-      }
-
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
-        try {
-          const msg = JSON.parse(trimmed) as {
-            type?: string;
-            snapshot?: AiAnalysisProgressState;
-            data?: ProjectAnalysisResponse;
-            error?: string;
-            projectTitle?: string;
-          };
-          if (msg.type === 'progress' && msg.snapshot) {
-            emitAi(msg.snapshot);
-          } else if (msg.type === 'result' && msg.data) {
-            finalResult = msg.data;
-            emitAi({
-              ...currentAi,
-              phase: 'done',
-              percent: 100,
-            });
-          } else if (msg.type === 'error') {
-            streamError = msg.error || `خطا در تحلیل گراف پروژه با ${providerLabel}`;
-          } else if (!msg.type && typeof msg.projectTitle === 'string') {
-            // Fallback for plain JSON response
-            finalResult = msg as unknown as ProjectAnalysisResponse;
-          }
-        } catch {
-          // Wait for complete line or handle in final onload check
-        }
-      }
-    };
 
     xhr.upload.onprogress = (event) => {
       const total = event.lengthComputable && event.total > 0 ? event.total : payloadTotalBytes;
@@ -173,7 +234,6 @@ export function uploadProjectDigestWithProgress(
           ? currentState.uploadSpeedBps
           : calculateTransferSpeedBps(payloadTotalBytes, elapsedMs);
 
-      // Upload reached 100% — transition stage to 'analyzing' so Upload panel hides and AI panel appears
       emitUpload({
         stage: 'analyzing',
         percent: 100,
@@ -185,77 +245,28 @@ export function uploadProjectDigestWithProgress(
         etaSeconds: 0,
       });
 
-      emitAi({
+      onAiProgress({
         ...INITIAL_AI_PROGRESS,
         phase: 'connecting',
         percent: 5,
       });
     };
 
-    xhr.onreadystatechange = () => {
-      if (xhr.readyState === XMLHttpRequest.HEADERS_RECEIVED && downloadStartedAt === null) {
-        downloadStartedAt = performance.now();
-      }
-    };
-
-    xhr.onprogress = (event) => {
-      if (downloadStartedAt === null) {
-        downloadStartedAt = performance.now();
-      }
-      const elapsedMs = performance.now() - downloadStartedAt;
-      const measuredDlSpeed = calculateTransferSpeedBps(event.loaded, elapsedMs);
-      if (measuredDlSpeed > 0) {
-        emitUpload({
-          downloadedBytes: event.loaded,
-          downloadSpeedBps: measuredDlSpeed,
-        });
-      }
-      processStreamText(false);
-    };
-
     xhr.onload = () => {
-      processStreamText(true);
+      let parsed: JobStatusPayload = {};
+      try {
+        parsed = xhr.responseText ? (JSON.parse(xhr.responseText) as JobStatusPayload) : {};
+      } catch {
+        parsed = {};
+      }
 
-      if (streamError) {
+      if (xhr.status < 200 || xhr.status >= 300 || !parsed.jobId) {
         emitUpload({ stage: 'error' });
-        reject(new Error(streamError));
+        reject(new Error(parsed.error || `خطا در شروع صف تحلیل پروژه با ${providerLabel}`));
         return;
       }
 
-      if (xhr.status < 200 || xhr.status >= 300) {
-        let errorMsg = `خطا در تحلیل گراف پروژه با ${providerLabel}`;
-        try {
-          const parsedErr = xhr.responseText ? JSON.parse(xhr.responseText) : {};
-          if (typeof parsedErr?.error === 'string' && parsedErr.error) {
-            errorMsg = parsedErr.error;
-          }
-        } catch {
-          // Ignore parse error on non-JSON body
-        }
-        emitUpload({ stage: 'error' });
-        reject(new Error(errorMsg));
-        return;
-      }
-
-      if (!finalResult && xhr.responseText) {
-        try {
-          const direct = JSON.parse(xhr.responseText);
-          if (direct && typeof direct.projectTitle === 'string') {
-            finalResult = direct as ProjectAnalysisResponse;
-          }
-        } catch {
-          // Ignored
-        }
-      }
-
-      if (!finalResult) {
-        emitUpload({ stage: 'error' });
-        reject(new Error(`پاسخ معتبری از استریم ${providerLabel} دریافت نشد.`));
-        return;
-      }
-
-      emitUpload({ stage: 'done' });
-      resolve(finalResult);
+      resolve(parsed);
     };
 
     xhr.onerror = () => {
@@ -272,11 +283,55 @@ export function uploadProjectDigestWithProgress(
       emitUpload({ stage: 'error' });
       reject(
         new Error(
-          `زمان انتظار برای دریافت پاسخ از ${providerLabel} به پایان رسید (Timeout). لطفاً دوباره تلاش کنید یا مدل دیگری را امتحان کنید.`
+          `زمان انتظار برای ارسال اطلاعات به سرور به پایان رسید (Timeout). لطفاً دوباره تلاش کنید.`
         )
       );
     };
 
-    xhr.send(payloadString);
+    if (signal?.aborted) {
+      reject(new Error('فرایند آپلود لغو شد.'));
+      return;
+    }
+
+    const handleAbort = () => {
+      xhr.abort();
+    };
+    signal?.addEventListener('abort', handleAbort, { once: true });
+
+    xhr.onloadend = () => {
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
+    xhr.send(encoded.body as XMLHttpRequestBodyInit);
   });
+
+  if (jobInit.mode === 'map-reduce' && (jobInit.totalChunks ?? 0) >= 2) {
+    onAiProgress({
+      ...INITIAL_AI_PROGRESS,
+      phase: 'thinking',
+      percent: 8,
+      statusHint: `صف پردازش چندمرحله‌ای فعال شد (${jobInit.totalChunks} بخش)...`,
+    });
+  }
+
+  try {
+    const result = await pollAnalysisJob({
+      jobId: jobInit.jobId!,
+      providerLabel,
+      onAiProgress,
+      signal,
+      onUploadDownloadStats: (bytes, speedBps) => {
+        emitUpload({
+          downloadedBytes: bytes,
+          downloadSpeedBps: speedBps > 0 ? speedBps : currentState.downloadSpeedBps,
+        });
+      },
+    });
+    emitUpload({ stage: 'done' });
+    return result;
+  } catch (err) {
+    emitUpload({ stage: 'error' });
+    throw err;
+  }
 }
+

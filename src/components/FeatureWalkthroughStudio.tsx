@@ -18,9 +18,16 @@ import type {
   VoiceOption,
 } from '../types/graphify';
 import { extractFeatureSubgraph } from '../utils/graphifyParser';
-import { collectFeatureSourceContext } from '../utils/projectFolderReader';
+import { collectFeatureSourceContextAsync } from '../utils/projectFolderReader';
+import {
+  buildWalkthroughCacheKey,
+  getCachedFeatureWalkthrough,
+  setCachedFeatureWalkthrough,
+} from '../utils/projectCache';
+import { maybeCompressJsonPayload } from '../utils/compression';
 import type { AiProviderConfig } from '../utils/aiProviderSettings';
 import type { ReasoningLevel } from '../utils/reasoningPlans';
+import { resolveVoiceForProvider } from '../utils/voiceOptions';
 import {
   INITIAL_FEATURE_PROGRESS,
   formatBytes,
@@ -95,6 +102,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   });
   const walkthroughCacheRef = useRef(walkthroughCache);
   walkthroughCacheRef.current = walkthroughCache;
+  const bypassCacheFeatureRef = useRef<string | null>(null);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -123,8 +131,11 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     [analysis.features, selectedFeatureId]
   );
 
+  const walkthroughKeyPrefix = `${providerConfig.provider}:${providerConfig.baseUrl}:${providerConfig.model}`;
+  const getWalkthroughCacheKey = (featureId: string) => `${walkthroughKeyPrefix}:${featureId}`;
+
   const activeWalkthrough: FeatureWalkthrough | null = selectedFeatureId
-    ? walkthroughCache[selectedFeatureId] ?? null
+    ? walkthroughCache[getWalkthroughCacheKey(selectedFeatureId)] ?? null
     : null;
 
   // Cleanup audio URLs on unmount
@@ -171,7 +182,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   // Fetch feature deep-dive once per unselected/uncached feature (with AbortController cleanup)
   useEffect(() => {
     if (!activeFeature) return;
-    const cached = walkthroughCacheRef.current[activeFeature.id];
+    const cacheKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${providerConfig.model}:${activeFeature.id}`;
+    const cached = walkthroughCacheRef.current[cacheKey];
     if (cached) {
       const firstLine =
         cached.steps[0]?.lineExplanations[0]?.lineNumber ?? cached.steps[0]?.startLine ?? null;
@@ -205,103 +217,166 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
       });
 
       try {
+        const persistedKey = bundle.cacheFingerprint
+          ? buildWalkthroughCacheKey({
+              fingerprint: bundle.cacheFingerprint,
+              provider: providerConfig.provider,
+              baseUrl: providerConfig.baseUrl,
+              model: providerConfig.model,
+              reasoningLevel,
+              featureId: activeFeature.id,
+            })
+          : null;
+
+        const shouldBypassCache = bypassCacheFeatureRef.current === activeFeature.id;
+        if (shouldBypassCache) {
+          bypassCacheFeatureRef.current = null;
+        }
+
+        if (persistedKey && !shouldBypassCache) {
+          const persisted = await getCachedFeatureWalkthrough(persistedKey);
+          if (persisted && !cancelled) {
+            setWalkthroughCache((prev) => ({ ...prev, [cacheKey]: persisted }));
+            setActiveStepIndex(0);
+            const firstLine =
+              persisted.steps[0]?.lineExplanations[0]?.lineNumber ??
+              persisted.steps[0]?.startLine ??
+              null;
+            setActiveLineNumber(firstLine);
+            setLoadingFeatureId(null);
+            setFeatureProgress(null);
+            return;
+          }
+        }
+
         const { nodes: subgraphNodes, edges: subgraphEdges } = extractFeatureSubgraph(
           bundle.graph,
           activeFeature
         );
 
-        const sourceContext = collectFeatureSourceContext(
+        const sourceContext = await collectFeatureSourceContextAsync(
           subgraphNodes,
           activeFeature,
           bundle.sourceFiles,
+          bundle.sourceFileHandles,
           { maxFiles: 5, maxTotalChars: 15_000 }
         );
+        if (cancelled) return;
 
-        const res = await fetch('/api/analyze-feature', {
+        const featurePayloadString = JSON.stringify({
+          projectName: bundle.graph.report.projectName || bundle.projectFolderName,
+          feature: activeFeature,
+          subgraphNodes,
+          subgraphEdges,
+          sourceFiles: sourceContext,
+          reasoningLevel,
+          providerConfig,
+        });
+        const encodedFeature = await maybeCompressJsonPayload(featurePayloadString);
+
+        let activeJobId: string | null = null;
+        const cancelRemoteJob = () => {
+          if (activeJobId) {
+            const idToCancel = activeJobId;
+            activeJobId = null;
+            void fetch(`/api/feature-jobs/${encodeURIComponent(idToCancel)}/cancel`, {
+              method: 'POST',
+            }).catch(() => {});
+          }
+        };
+        controller.signal.addEventListener('abort', cancelRemoteJob, { once: true });
+
+        const res = await fetch('/api/feature-jobs', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Accept: 'application/x-ndjson, application/json',
+            ...(encodedFeature.compressed ? { 'Content-Encoding': 'gzip' } : {}),
           },
-          body: JSON.stringify({
-            projectName: bundle.graph.report.projectName || bundle.projectFolderName,
-            feature: activeFeature,
-            subgraphNodes,
-            subgraphEdges,
-            sourceFiles: sourceContext,
-            reasoningLevel,
-            providerConfig,
-          }),
+          body: encodedFeature.body as BodyInit,
           signal: controller.signal,
         });
 
-        const contentType = res.headers.get('content-type') || '';
+        const initData = (await res.json().catch(() => ({}))) as {
+          jobId?: string;
+          error?: string;
+        };
+        if (!res.ok || !initData.jobId) {
+          throw new Error(initData.error || 'خطا در شروع تحلیل مسیر قابلیت');
+        }
+        activeJobId = initData.jobId;
+
         let resolvedWalkthrough: FeatureWalkthrough | null = null;
+        let consecutivePollErrors = 0;
+        const pollStartedAt = performance.now();
 
-        if (contentType.includes('application/x-ndjson') && res.body) {
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          let streamErrMsg: string | null = null;
-
-          const processLine = (line: string) => {
-            const trimmed = line.trim();
-            if (!trimmed) return;
-            let evt: {
-              type?: string;
+        while (!cancelled && performance.now() - pollStartedAt < 6 * 60 * 1_000) {
+          try {
+            const pollRes = await fetch(
+              `/api/feature-jobs/${encodeURIComponent(activeJobId!)}`,
+              {
+                cache: 'no-store',
+                signal: controller.signal,
+              }
+            );
+            if (pollRes.status === 404) {
+              throw new Error('شناسه تحلیل قابلیت منقضی شد. لطفاً دوباره تلاش کنید.');
+            }
+            if (!pollRes.ok) {
+              throw new Error(`POLL_HTTP_${pollRes.status}`);
+            }
+            const jobData = (await pollRes.json()) as {
+              status?: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
               progress?: Partial<FeatureAnalysisProgressState>;
-              data?: FeatureWalkthrough;
+              result?: FeatureWalkthrough;
               error?: string;
             };
-            try {
-              evt = JSON.parse(trimmed);
-            } catch {
-              return;
-            }
-            if (evt.type === 'progress' && evt.progress && !cancelled) {
+            consecutivePollErrors = 0;
+
+            if (jobData.progress && !cancelled) {
               setFeatureProgress((prev) => ({
                 ...(prev ?? INITIAL_FEATURE_PROGRESS),
-                ...evt.progress,
-                discoveredStepTitles: Array.isArray(evt.progress?.discoveredStepTitles)
-                  ? evt.progress.discoveredStepTitles
+                ...jobData.progress,
+                discoveredStepTitles: Array.isArray(jobData.progress?.discoveredStepTitles)
+                  ? jobData.progress.discoveredStepTitles
                   : prev?.discoveredStepTitles ?? [],
               }));
-            } else if (evt.type === 'result' && evt.data) {
-              resolvedWalkthrough = evt.data;
-            } else if (evt.type === 'error') {
-              streamErrMsg = evt.error || 'خطا در تحلیل مسیر قابلیت';
             }
-          };
 
-          while (!cancelled) {
-            const { done, value } = await reader.read();
-            if (done) {
-              buffer += decoder.decode();
+            if (jobData.status === 'done' && jobData.result) {
+              activeJobId = null;
+              resolvedWalkthrough = jobData.result;
               break;
             }
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-            for (const line of lines) {
-              processLine(line);
+            if (jobData.status === 'error' || jobData.status === 'cancelled') {
+              activeJobId = null;
+              throw new Error(jobData.error || 'خطا در تحلیل مسیر قابلیت');
+            }
+          } catch (pollErr) {
+            if (cancelled || (pollErr instanceof Error && pollErr.name === 'AbortError')) {
+              throw pollErr;
+            }
+            const msg = pollErr instanceof Error ? pollErr.message : '';
+            if (
+              msg &&
+              !msg.startsWith('POLL_HTTP_') &&
+              !/failed to fetch|networkerror|load failed|json/i.test(msg)
+            ) {
+              throw pollErr;
+            }
+            consecutivePollErrors += 1;
+            if (consecutivePollErrors >= 6) {
+              throw new Error('ارتباط با سرور برای دریافت مسیر قابلیت قطع شد. لطفاً دوباره تلاش کنید.');
             }
           }
 
-          if (!cancelled && buffer.trim()) {
-            for (const line of buffer.split('\n')) {
-              processLine(line);
-            }
-          }
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 950);
+          });
+        }
 
-          if (streamErrMsg) {
-            throw new Error(streamErrMsg);
-          }
-        } else {
-          const data = await res.json();
-          if (!res.ok) {
-            throw new Error(data.error || 'خطا در تحلیل مسیر قابلیت');
-          }
-          resolvedWalkthrough = data as FeatureWalkthrough;
+        if (activeJobId && !cancelled) {
+          cancelRemoteJob();
+          throw new Error('زمان انتظار برای تحلیل این قابلیت به پایان رسید. لطفاً دوباره تلاش کنید.');
         }
 
         if (!resolvedWalkthrough) {
@@ -309,7 +384,18 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         }
 
         if (!cancelled) {
-          setWalkthroughCache((prev) => ({ ...prev, [activeFeature.id]: resolvedWalkthrough! }));
+          setWalkthroughCache((prev) => ({ ...prev, [cacheKey]: resolvedWalkthrough! }));
+          if (bundle.cacheFingerprint) {
+            const persistedKey = buildWalkthroughCacheKey({
+              fingerprint: bundle.cacheFingerprint,
+              provider: providerConfig.provider,
+              baseUrl: providerConfig.baseUrl,
+              model: providerConfig.model,
+              reasoningLevel,
+              featureId: activeFeature.id,
+            });
+            void setCachedFeatureWalkthrough(persistedKey, resolvedWalkthrough);
+          }
           setActiveStepIndex(0);
           const firstLine =
             resolvedWalkthrough.steps[0]?.lineExplanations[0]?.lineNumber ??
@@ -337,7 +423,14 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
       cancelled = true;
       controller.abort();
     };
-  }, [activeFeature, bundle, reloadNonce]);
+  }, [
+    activeFeature,
+    bundle,
+    reloadNonce,
+    providerConfig.provider,
+    providerConfig.baseUrl,
+    providerConfig.model,
+  ]);
 
   const stopAudio = () => {
     playSessionRef.current += 1;
@@ -366,7 +459,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     const defaultLine = step.lineExplanations[0]?.lineNumber ?? step.startLine;
     setActiveLineNumber(defaultLine);
 
-    const cacheKey = `${activeWalkthrough.featureId}:${stepIdx}:${voice}:${hashNarration(step.narration ?? '')}`;
+    const activeVoice = resolveVoiceForProvider(voice, providerConfig.provider);
+    const cacheKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${activeWalkthrough.featureId}:${stepIdx}:${activeVoice}:${hashNarration(step.narration ?? '')}`;
     let url = audioUrlCacheRef.current[cacheKey];
 
     if (!url) {
@@ -379,8 +473,9 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: step.narration,
-            voice,
-            geminiApiKey,
+            voice: activeVoice,
+            providerConfig,
+            geminiApiKey: providerConfig.provider === 'gemini' ? geminiApiKey : undefined,
             style: 'Clear, engaging Persian software walkthrough narrator explaining code step by step',
           }),
           signal: controller.signal,
@@ -838,7 +933,10 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             </div>
             <button
               type="button"
-              onClick={() => setReloadNonce((n) => n + 1)}
+              onClick={() => {
+                bypassCacheFeatureRef.current = activeFeature.id;
+                setReloadNonce((n) => n + 1);
+              }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 dark:bg-red-500 dark:hover:bg-red-400 text-white dark:text-slate-950 text-xs font-medium shrink-0 transition-colors cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -931,7 +1029,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                   isPlaying={isPlaying}
                   isLoadingAudio={isLoadingAudio}
                   autoAdvance={autoAdvance}
-                  voice={voice}
+                  voice={resolveVoiceForProvider(voice, providerConfig.provider)}
+                  provider={providerConfig.provider}
                   audioError={audioError}
                   onSelectStep={handleSelectStep}
                   onSelectLine={(lineNum) => setActiveLineNumber(lineNum)}

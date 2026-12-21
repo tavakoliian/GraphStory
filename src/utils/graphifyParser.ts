@@ -8,7 +8,8 @@ import type {
   ParsedGraphReport,
   ProjectFeature,
 } from '../types/graphify';
-import { hasIgnoredDirSegment, shouldIgnorePath } from './pathFilter';
+import { hasIgnoredDirSegment, isLowPriorityNoiseFile, normalizePathSlashes, shouldIgnorePath } from './pathFilter';
+import { enforceDigestCharBudget } from './digestCompact';
 import { getReasoningPlan, type ReasoningLevel } from './reasoningPlans';
 
 /**
@@ -172,9 +173,12 @@ export function parseGraphifyFiles(graphHtml: string, reportMd: string): ParsedG
   };
 }
 
+const ENTRY_HINT_RE =
+  /(?:^|[/._-])(?:routes?|pages?|api|controllers?|actions?|loaders?|handlers?|server|app|index|main|services?)(?:[/._-]|$)/i;
+
 /**
- * Builds a concise architectural digest for Gemini so even 1000+ node graphs
- * fit comfortably while preserving entrypoints, routes, services, and edges.
+ * Builds a concise architectural digest bounded by character/token budgets so even
+ * very large graphs (thousands of nodes) stay fast and reliable across AI providers.
  */
 export function buildProjectDigestForAI(
   graph: ParsedGraph,
@@ -188,7 +192,7 @@ export function buildProjectDigestForAI(
     (n) =>
       n.source_file &&
       !shouldIgnorePath(n.source_file) &&
-      !n.source_file.endsWith('.json')
+      !n.source_file.toLowerCase().endsWith('.json')
   );
 
   const fileGroups = new Map<string, GraphNode[]>();
@@ -199,33 +203,49 @@ export function buildProjectDigestForAI(
     fileGroups.set(node.source_file, list);
   }
 
-  // Prioritize entrypoints, routes, controllers, pages, APIs, services, and high-degree files
+  // Prioritize core app entrypoints, routes, controllers, pages, APIs, services, and high-degree files;
+  // push tests, mocks, migrations, fixtures, and generated files to the bottom.
   const rankedFiles = Array.from(fileGroups.entries())
     .map(([file, nodes]) => {
       const totalDegree = nodes.reduce((sum, n) => sum + (n.degree ?? 1), 0);
-      const isEntryHint = /(route|page|api|controller|action|loader|handler|server|app\.|index|main|service)/i.test(
-        file
-      );
-      const score = totalDegree + (isEntryHint ? 35 : 0);
+      const isNoise = isLowPriorityNoiseFile(file);
+      const isEntryHint = !isNoise && ENTRY_HINT_RE.test(file);
+      const score = totalDegree + (isEntryHint ? 35 : 0) - (isNoise ? 100 : 0);
+      const sortedNodes = [...nodes].sort((a, b) => (b.degree ?? 1) - (a.degree ?? 1));
       return {
         file,
         score,
-        symbols: nodes.slice(0, 8).map((n) => ({ id: n.id, label: n.label, degree: n.degree ?? 1 })),
+        isNoise,
+        symbols: sortedNodes
+          .slice(0, plan.maxSymbolsPerFile)
+          .map((n) => ({ id: n.id, label: n.label, degree: n.degree ?? 1 })),
       };
     })
-    .sort((a, b) => b.score - a.score)
-    .slice(0, plan.maxRankedFiles);
+    .sort((a, b) => {
+      if (a.isNoise !== b.isNoise) return a.isNoise ? 1 : -1;
+      return b.score - a.score;
+    })
+    .slice(0, plan.maxRankedFiles)
+    .map(({ file, score, symbols }) => ({ file, score, symbols }));
 
   const topNodeIds = new Set(
     rankedFiles.flatMap((f) => f.symbols.map((s) => s.id))
   );
 
-  const keyEdges = graph.edges
-    .filter(
-      (e) =>
-        (topNodeIds.has(e.from) || topNodeIds.has(e.to)) &&
-        e.label !== 'contains'
-    )
+  // Prefer semantic execution edges connecting top nodes on BOTH ends before single-ended edges
+  const bothEndsEdges: GraphEdge[] = [];
+  const oneEndEdges: GraphEdge[] = [];
+  for (const e of graph.edges) {
+    if (e.label === 'contains') continue;
+    const hasFrom = topNodeIds.has(e.from);
+    const hasTo = topNodeIds.has(e.to);
+    if (hasFrom && hasTo) {
+      bothEndsEdges.push(e);
+    } else if (hasFrom || hasTo) {
+      oneEndEdges.push(e);
+    }
+  }
+  const keyEdges = [...bothEndsEdges, ...oneEndEdges]
     .slice(0, plan.maxKeyEdges)
     .map((e) => ({
       from: e.from,
@@ -234,33 +254,47 @@ export function buildProjectDigestForAI(
     }));
 
   const isIgnoredReportText = (text: string) =>
-    hasIgnoredDirSegment(text) || /(?:^|[\s`"'(])node_modules(?:[\\/]|$)/.test(text);
+    hasIgnoredDirSegment(text) || /(?:^|[\s`"'(])node_modules(?:[\\/]|$)/i.test(text);
 
-  return {
+  // Prioritize core files in sampleIndexedPaths before noise files
+  const prioritizedIndexedPaths = [
+    ...cleanIndexedPaths.filter((p) => !isLowPriorityNoiseFile(p)),
+    ...cleanIndexedPaths.filter((p) => isLowPriorityNoiseFile(p)),
+  ];
+
+  const rawDigest = {
     projectName: graph.report.projectName,
     totalNodes: graph.nodes.length,
     totalEdges: graph.edges.length,
     totalSourceFilesIndexed: cleanIndexedPaths.length,
-    summaryLines: graph.report.summaryLines,
-    godNodes: graph.report.godNodes.filter((g) => !isIgnoredReportText(g.label)).slice(0, 12),
+    summaryLines: graph.report.summaryLines
+      .filter((line) => !isIgnoredReportText(line))
+      .slice(0, plan.maxSummaryLines),
+    godNodes: graph.report.godNodes
+      .filter((g) => !isIgnoredReportText(g.label))
+      .slice(0, 12),
     communities: graph.report.communities
+      .slice(0, plan.maxCommunities)
       .map((c) => ({
         ...c,
-        sampleNodes: c.sampleNodes.filter((sample) => !isIgnoredReportText(sample)),
-      }))
-      .slice(0, 20),
+        sampleNodes: c.sampleNodes
+          .filter((sample) => !isIgnoredReportText(sample))
+          .slice(0, plan.maxCommunitySamples),
+      })),
     surprisingConnections: graph.report.surprisingConnections
       .filter((conn) => !isIgnoredReportText(conn))
       .slice(0, 8),
     rankedFiles,
     keyEdges,
-    sampleIndexedPaths: cleanIndexedPaths.slice(0, plan.maxIndexedSamples),
+    sampleIndexedPaths: prioritizedIndexedPaths.slice(0, plan.maxIndexedSamples),
   };
+
+  return enforceDigestCharBudget(rawDigest, plan.maxDigestChars);
 }
 
 /**
  * Extracts a focused subgraph (up to ~34 nodes) around a selected feature's
- * entry node and involved files so the animated graph & Gemini trace stay sharp.
+ * entry node and involved files so the animated graph & AI trace stay sharp.
  */
 export function extractFeatureSubgraph(
   graph: ParsedGraph,
@@ -281,22 +315,36 @@ export function extractFeatureSubgraph(
   }
 
   if (feature.involvedFiles.length > 0 || feature.entryFile) {
-    const targetFiles = new Set([
-      ...(feature.entryFile ? [feature.entryFile] : []),
-      ...feature.involvedFiles,
-    ]);
+    const targetFiles = new Set(
+      [...(feature.entryFile ? [feature.entryFile] : []), ...feature.involvedFiles]
+        .map((tf) => normalizePathSlashes(tf).replace(/^\.\//, ''))
+        .filter(Boolean)
+    );
+    const targetByBasename = new Map<string, string[]>();
+    for (const tf of targetFiles) {
+      const slashIdx = tf.lastIndexOf('/');
+      const base = slashIdx === -1 ? tf : tf.slice(slashIdx + 1);
+      const list = targetByBasename.get(base) ?? [];
+      list.push(tf);
+      targetByBasename.set(base, list);
+    }
+
     for (const node of graph.nodes) {
       if (node.source_file && !shouldIgnorePath(node.source_file)) {
-        const nodeSource = node.source_file.replace(/\\/g, '/');
-        for (const rawTf of targetFiles) {
-          const tf = rawTf.replace(/\\/g, '/');
-          if (
-            nodeSource === tf ||
-            nodeSource.endsWith(`/${tf}`) ||
-            tf.endsWith(`/${nodeSource}`)
-          ) {
-            seedIds.add(node.id);
-            break;
+        const nodeSource = normalizePathSlashes(node.source_file).replace(/^\.\//, '');
+        if (targetFiles.has(nodeSource)) {
+          seedIds.add(node.id);
+        } else {
+          const slashIdx = nodeSource.lastIndexOf('/');
+          const base = slashIdx === -1 ? nodeSource : nodeSource.slice(slashIdx + 1);
+          const candidates = targetByBasename.get(base);
+          if (candidates) {
+            for (const tf of candidates) {
+              if (nodeSource.endsWith(`/${tf}`) || tf.endsWith(`/${nodeSource}`)) {
+                seedIds.add(node.id);
+                break;
+              }
+            }
           }
         }
       }
@@ -304,14 +352,14 @@ export function extractFeatureSubgraph(
     }
   }
 
-  // Fallback: match by label keywords if still empty
+  // Fallback: match by highest degree nodes if still empty
   if (seedIds.size === 0) {
     const highest = [...graph.nodes]
       .filter(
         (n) =>
           n.source_file &&
           !shouldIgnorePath(n.source_file) &&
-          !n.source_file.endsWith('.json')
+          !n.source_file.toLowerCase().endsWith('.json')
       )
       .sort((a, b) => (b.degree ?? 0) - (a.degree ?? 0))
       .slice(0, 4);
@@ -344,9 +392,10 @@ export function extractFeatureSubgraph(
     id,
     depth: 0,
   }));
+  let head = 0;
 
-  while (queue.length > 0 && selectedIds.size < 34) {
-    const current = queue.shift()!;
+  while (head < queue.length && selectedIds.size < 34) {
+    const current = queue[head++];
     if (current.depth >= 2) continue;
 
     const neighbors = [
@@ -358,7 +407,12 @@ export function extractFeatureSubgraph(
       const nextId = edge.from === current.id ? edge.to : edge.from;
       const nextNode = nodeMap.get(nextId);
       if (!nextNode) continue;
-      if (nextNode.source_file && (shouldIgnorePath(nextNode.source_file) || nextNode.source_file.endsWith('package.json'))) continue;
+      if (
+        nextNode.source_file &&
+        (shouldIgnorePath(nextNode.source_file) || nextNode.source_file.endsWith('package.json'))
+      ) {
+        continue;
+      }
 
       if (!selectedIds.has(nextId)) {
         selectedIds.add(nextId);
@@ -372,9 +426,17 @@ export function extractFeatureSubgraph(
     .map((id) => nodeMap.get(id))
     .filter((n): n is GraphNode => Boolean(n));
 
-  const edges = graph.edges.filter(
-    (e) => selectedIds.has(e.from) && selectedIds.has(e.to)
-  );
+  // Collect induced edges directly from selected nodes' adjacency lists (avoids scanning full graph.edges)
+  const edges: GraphEdge[] = [];
+  for (const id of selectedIds) {
+    const outgoing = outAdj.get(id);
+    if (!outgoing) continue;
+    for (const e of outgoing) {
+      if (selectedIds.has(e.to)) {
+        edges.push(e);
+      }
+    }
+  }
 
   return { nodes, edges };
 }

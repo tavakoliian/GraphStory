@@ -13,6 +13,8 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import type { FeatureWalkthrough, VoiceOption, WalkthroughPhase } from '../types/graphify';
+import type { AiProviderId } from '../utils/aiProviderSettings';
+import { getVoiceChoicesForProvider } from '../utils/voiceOptions';
 
 interface SynchronizedCodePanelProps {
   walkthrough: FeatureWalkthrough;
@@ -23,6 +25,7 @@ interface SynchronizedCodePanelProps {
   isLoadingAudio: boolean;
   autoAdvance: boolean;
   voice: VoiceOption;
+  provider: AiProviderId;
   audioError: string | null;
   onSelectStep: (idx: number) => void;
   onSelectLine: (lineNumber: number) => void;
@@ -62,6 +65,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   isLoadingAudio,
   autoAdvance,
   voice,
+  provider,
   audioError,
   onSelectStep,
   onSelectLine,
@@ -320,11 +324,11 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
               aria-label="انتخاب صدای گوینده"
               className="border border-slate-200 dark:border-slate-700 rounded-md px-2 py-1 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs"
             >
-              <option value="Kore">Kore</option>
-              <option value="Zephyr">Zephyr</option>
-              <option value="Puck">Puck</option>
-              <option value="Charon">Charon</option>
-              <option value="Fenrir">Fenrir</option>
+              {getVoiceChoicesForProvider(provider).map((choice) => (
+                <option key={choice.id} value={choice.id}>
+                  {choice.shortLabel}
+                </option>
+              ))}
             </select>
           </div>
         </div>

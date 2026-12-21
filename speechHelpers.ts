@@ -74,21 +74,110 @@ export function getSpeakableSpeechChunks(text: string, maxChars = 1100): string[
   return chunkCleanedSpeech(cleaned, maxChars);
 }
 
+function findWavDataChunk(buf: Buffer): { dataOffset: number; dataSize: number } | null {
+  if (buf.length < 12) return null;
+  if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    return null;
+  }
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString("ascii", offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const chunkDataStart = offset + 8;
+    if (chunkId === "data") {
+      // OpenAI streaming WAV sometimes uses 0xFFFFFFFF sentinel size; clamp to actual buffer length
+      const available = buf.length - chunkDataStart;
+      const safeSize =
+        chunkSize === 0 || chunkSize === 0xffffffff || chunkDataStart + chunkSize > buf.length
+          ? available
+          : chunkSize;
+      return { dataOffset: chunkDataStart, dataSize: safeSize };
+    }
+    const nextOffset = chunkDataStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset || nextOffset > buf.length) break;
+    offset = nextOffset;
+  }
+  return null;
+}
+
+function buildStandardWavHeader(template: Buffer, totalPcmBytes: number): Buffer {
+  const header = Buffer.alloc(44);
+  const riffValid =
+    template.length >= 44 &&
+    template.toString("ascii", 0, 4) === "RIFF" &&
+    template.toString("ascii", 8, 12) === "WAVE";
+
+  if (!riffValid) {
+    header.write("RIFF", 0, "ascii");
+    header.writeUInt32LE(36 + totalPcmBytes, 4);
+    header.write("WAVE", 8, "ascii");
+    header.write("fmt ", 12, "ascii");
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(24000, 24);
+    header.writeUInt32LE(48000, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write("data", 36, "ascii");
+    header.writeUInt32LE(totalPcmBytes, 40);
+    return header;
+  }
+
+  let audioFormat = 1;
+  let numChannels = 1;
+  let sampleRate = 24000;
+  let byteRate = 48000;
+  let blockAlign = 2;
+  let bitsPerSample = 16;
+
+  let offset = 12;
+  while (offset + 8 <= template.length) {
+    const chunkId = template.toString("ascii", offset, offset + 4);
+    const chunkSize = template.readUInt32LE(offset + 4);
+    const chunkStart = offset + 8;
+    if (chunkId === "fmt " && chunkSize >= 16 && chunkStart + 16 <= template.length) {
+      audioFormat = template.readUInt16LE(chunkStart);
+      numChannels = template.readUInt16LE(chunkStart + 2);
+      sampleRate = template.readUInt32LE(chunkStart + 4);
+      byteRate = template.readUInt32LE(chunkStart + 8);
+      blockAlign = template.readUInt16LE(chunkStart + 12);
+      bitsPerSample = template.readUInt16LE(chunkStart + 14);
+      break;
+    }
+    const nextOffset = chunkStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset || nextOffset > template.length) break;
+    offset = nextOffset;
+  }
+
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + totalPcmBytes, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(audioFormat, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(totalPcmBytes, 40);
+  return header;
+}
+
 export function mergeWavBuffers(buffers: Buffer[]): Buffer {
   if (buffers.length === 0) return Buffer.alloc(0);
   if (buffers.length === 1) return buffers[0];
-  const pcmParts = buffers.map((buf) =>
-    buf.length >= 44 ? buf.subarray(44) : Buffer.alloc(0)
-  );
+  const pcmParts = buffers.map((buf) => {
+    const found = findWavDataChunk(buf);
+    if (found) {
+      return buf.subarray(found.dataOffset, found.dataOffset + found.dataSize);
+    }
+    return buf.length >= 44 ? buf.subarray(44) : Buffer.alloc(0);
+  });
   const totalPcmBytes = pcmParts.reduce((sum, part) => sum + part.length, 0);
-
-  const header = Buffer.alloc(44);
-  const template = buffers.find((buf) => buf.length >= 44);
-  if (template) {
-    template.copy(header, 0, 0, 44);
-  }
-  header.writeUInt32LE(36 + totalPcmBytes, 4);
-  header.writeUInt32LE(totalPcmBytes, 40);
-
+  const template = buffers.find((buf) => buf.length >= 44) ?? Buffer.alloc(0);
+  const header = buildStandardWavHeader(template, totalPcmBytes);
   return Buffer.concat([header, ...pcmParts]);
 }

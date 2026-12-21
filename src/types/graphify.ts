@@ -67,6 +67,9 @@ export interface LoadedProjectBundle {
   isSamplePreview?: boolean;
   graph: ParsedGraph;
   sourceFiles: Map<string, string>;
+  sourceFileHandles?: Map<string, File>;
+  indexedFilePaths?: string[];
+  cacheFingerprint?: string;
   totalIndexedFiles: number;
   missingReason?: string;
 }
@@ -132,4 +135,22 @@ export interface FeatureWalkthrough {
   subgraphEdges: GraphEdge[];
 }
 
-export type VoiceOption = 'Kore' | 'Puck' | 'Charon' | 'Zephyr' | 'Fenrir';
+export type { GeminiVoiceOption, OpenAiVoiceOption } from '../utils/voiceOptions';
+
+export type VoiceOption =
+  | 'Kore'
+  | 'Puck'
+  | 'Charon'
+  | 'Zephyr'
+  | 'Fenrir'
+  | 'coral'
+  | 'nova'
+  | 'alloy'
+  | 'ash'
+  | 'ballad'
+  | 'echo'
+  | 'fable'
+  | 'onyx'
+  | 'sage'
+  | 'shimmer'
+  | 'verse';

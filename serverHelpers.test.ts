@@ -535,6 +535,101 @@ test('extractStreamedFeatureProgress tracks provider, speed, thinkingCount, perc
   assert.ok(generating.percent >= 60 && generating.percent <= 97);
 });
 
+import { mergeWavBuffers } from './speechHelpers.ts';
+
+test('validateAndNormalizeProviderBaseUrl strips accidentally pasted OpenAI endpoint suffixes', () => {
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://api.openai.com/v1/chat/completions', 'openai'),
+    'https://api.openai.com/v1'
+  );
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://openrouter.ai/api/v1/responses/', 'openai'),
+    'https://openrouter.ai/api/v1'
+  );
+  assert.equal(
+    validateAndNormalizeProviderBaseUrl('https://api.openai.com/v1/audio/speech', 'openai'),
+    'https://api.openai.com/v1'
+  );
+});
+
+test('parseProviderModelsResponse filters non-chat OpenAI models like embeddings, TTS, whisper, and realtime', () => {
+  const openaiModels = parseProviderModelsResponse('openai', {
+    data: [
+      { id: 'text-embedding-3-small' },
+      { id: 'gpt-4o-mini-tts' },
+      { id: 'tts-1' },
+      { id: 'whisper-1' },
+      { id: 'gpt-4o-realtime-preview' },
+      { id: 'gpt-image-1' },
+      { id: 'omni-moderation-latest' },
+      { id: 'gpt-5' },
+      { id: 'gpt-4o' },
+      { id: 'o3-mini' },
+    ],
+  });
+  assert.deepEqual(
+    openaiModels.map((m) => m.id),
+    ['gpt-4o', 'gpt-5', 'o3-mini']
+  );
+});
+
+test('normalizeFeatureWalkthroughResult coerces numeric strings for line numbers and stepIndex', () => {
+  const normalized = normalizeFeatureWalkthroughResult(
+    {
+      featureId: 'f1',
+      featureTitle: 'تست عددی',
+      steps: [
+        {
+          stepIndex: '2',
+          phase: 'execution',
+          title: 'گام ۲',
+          nodeId: 'n1',
+          startLine: '10',
+          endLine: '15',
+          lineExplanations: [{ lineNumber: '12', codeLine: 'const x = 1;', explanation: 'توضیح خط' }],
+        },
+      ],
+    },
+    [{ id: 'n1' }]
+  );
+  const step = (normalized.steps as Array<{ startLine: number; endLine: number; lineExplanations: Array<{ lineNumber: number }> }>)[0];
+  assert.equal(step.startLine, 10);
+  assert.equal(step.endLine, 15);
+  assert.equal(step.lineExplanations[0].lineNumber, 12);
+});
+
+test('mergeWavBuffers locates data chunk past extra LIST subchunk and handles 0xFFFFFFFF streaming length', () => {
+  const makeWav = (pcm: Buffer, withListChunk: boolean, sentinelSize: boolean) => {
+    const fmt = Buffer.alloc(24);
+    fmt.write('fmt ', 0, 'ascii');
+    fmt.writeUInt32LE(16, 4);
+    fmt.writeUInt16LE(1, 8);
+    fmt.writeUInt16LE(1, 10);
+    fmt.writeUInt32LE(24000, 12);
+    fmt.writeUInt32LE(48000, 16);
+    fmt.writeUInt16LE(2, 20);
+    fmt.writeUInt16LE(16, 22);
+
+    const list = withListChunk ? Buffer.from('LIST\x04\x00\x00\x00INFO', 'binary') : Buffer.alloc(0);
+    const dataHeader = Buffer.alloc(8);
+    dataHeader.write('data', 0, 'ascii');
+    dataHeader.writeUInt32LE(sentinelSize ? 0xffffffff : pcm.length, 4);
+
+    const payload = Buffer.concat([Buffer.from('WAVE', 'ascii'), fmt, list, dataHeader, pcm]);
+    const riff = Buffer.alloc(8);
+    riff.write('RIFF', 0, 'ascii');
+    riff.writeUInt32LE(payload.length, 4);
+    return Buffer.concat([riff, payload]);
+  };
+
+  const wav1 = makeWav(Buffer.from([1, 2, 3, 4]), true, true);
+  const wav2 = makeWav(Buffer.from([5, 6, 7, 8]), false, false);
+  const merged = mergeWavBuffers([wav1, wav2]);
+  assert.equal(merged.length, 44 + 8);
+  assert.equal(merged.readUInt32LE(40), 8);
+  assert.deepEqual([...merged.subarray(44)], [1, 2, 3, 4, 5, 6, 7, 8]);
+});
+
 
 
 

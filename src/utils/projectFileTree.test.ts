@@ -195,3 +195,59 @@ test('filterGraphByExcludedPaths removes excluded nodes and dangling edges', () 
   assert.equal(filtered.edges.length, 1);
   assert.equal(filtered.edges[0].from, 'n1');
 });
+
+test('folder toggle collapses to single prefix, re-enabling child expands ancestor, and case-insensitive dirs are caught', async () => {
+  const { buildNodeCheckStateMap } = await import('./projectFileTree');
+  const tree = buildProjectFileTree(sampleEntries);
+
+  const src = tree.find((n) => n.name === 'src')!;
+  const afterFolderUncheck = toggleTreeNodeSelection(src, new Set(), tree);
+  assert.deepEqual(Array.from(afterFolderUncheck), ['src']);
+  assert.equal(getNodeCheckState(src, afterFolderUncheck), 'unchecked');
+
+  const statsAfter = computeTreeSelectionStats(tree, afterFolderUncheck);
+  assert.equal(statsAfter.excludedSelectableFiles, 2);
+
+  // Re-checking a single nested file expands just the ancestor so sibling stays excluded
+  const utils = src.children.find((c) => c.name === 'utils')!;
+  const math = utils.children.find((c) => c.name === 'math.ts')!;
+  const afterChildRecheck = toggleTreeNodeSelection(math, afterFolderUncheck, tree);
+  assert.equal(afterChildRecheck.has('src/index.ts'), true);
+  assert.equal(afterChildRecheck.has('src/utils/math.ts'), false);
+  assert.equal(getNodeCheckState(src, afterChildRecheck), 'indeterminate');
+
+  const stateMap = buildNodeCheckStateMap(tree, afterChildRecheck);
+  assert.equal(stateMap.get('src'), 'indeterminate');
+  assert.equal(stateMap.get('src/index.ts'), 'unchecked');
+  assert.equal(stateMap.get('src/utils/math.ts'), 'checked');
+
+  // Case-insensitive heavy dirs
+  assert.equal(classifyRelativePath('api/VENDOR/pkg/index.php').isAutoLockedIgnore, true);
+  assert.equal(classifyRelativePath('web/Build/app.js').isAutoLockedIgnore, true);
+
+  // Prefix exclusion also filters graph nodes properly
+  const graph: ParsedGraph = {
+    nodes: [
+      { id: 'n1', label: 'a', community: 0, source_file: 'src/index.ts' },
+      { id: 'n2', label: 'b', community: 0, source_file: 'src/utils/math.ts' },
+      { id: 'n3', label: 'c', community: 0, source_file: 'tests/math.test.ts' },
+    ],
+    edges: [{ from: 'n1', to: 'n2', label: 'calls' }],
+    legend: [],
+    report: {
+      projectName: 'demo',
+      date: '',
+      summaryLines: [],
+      godNodes: [],
+      communities: [],
+      surprisingConnections: [],
+      rawMarkdown: '',
+    },
+  };
+  const filteredByFolder = filterGraphByExcludedPaths(graph, afterFolderUncheck);
+  assert.deepEqual(
+    filteredByFolder.nodes.map((n) => n.id),
+    ['n3']
+  );
+  assert.equal(filteredByFolder.edges.length, 0);
+});

@@ -1,8 +1,9 @@
-import type { GraphNode, LoadedProjectBundle, ProjectFeature } from '../types/graphify';
+import type { GraphNode, LoadedProjectBundle, ParsedGraph, ProjectFeature } from '../types/graphify';
 import { parseGraphifyFiles } from './graphifyParser';
 import {
-  IGNORED_DIRS,
   hasIgnoredDirSegment,
+  isIgnoredDirName,
+  isLowPriorityNoiseFile,
   normalizePathSlashes,
   shouldIgnorePath,
 } from './pathFilter';
@@ -18,6 +19,12 @@ import {
   type FileTreeNode,
   type StagedFileEntry,
 } from './projectFileTree';
+import { parseGraphifyInWorkerOrFallback } from './graphWorkerClient';
+import {
+  computeProjectFingerprint,
+  getCachedParsedGraph,
+  setCachedParsedGraph,
+} from './projectCache';
 
 const CODE_EXTENSIONS = new Set([
   '.ts',
@@ -51,8 +58,11 @@ const CODE_EXTENSIONS = new Set([
   '.md',
 ]);
 
-const MAX_FILE_SIZE_BYTES = 180_000;
-const MAX_TOTAL_INDEXED_FILES = 1500;
+// Storing lightweight File handles lets us safely index far larger repositories without
+// reading every file into browser RAM up front; only the 5-6 files needed per feature are read.
+const MAX_FILE_SIZE_BYTES = 450_000;
+const MAX_TOTAL_INDEXED_FILES = 5_000;
+const DROP_TRAVERSAL_CONCURRENCY = 24;
 
 function isReadableSourceFile(filePath: string, size: number): boolean {
   if (size > MAX_FILE_SIZE_BYTES || size === 0) return false;
@@ -67,6 +77,75 @@ function isReadableSourceFile(filePath: string, size: number): boolean {
 
 function normalizeRelativePath(rawPath: string): string {
   return normalizePathSlashes(rawPath);
+}
+
+/**
+ * Scores candidate source files by Graphify degree and core-application relevance so
+ * large projects never drop important controllers/services due to filesystem ordering.
+ */
+function prioritizeCandidatesByGraph<T extends { relPath: string }>(
+  candidates: T[],
+  graph: ParsedGraph
+): T[] {
+  const degreeByPath = new Map<string, number>();
+  const degreeByBasename = new Map<string, number>();
+
+  for (const node of graph.nodes) {
+    if (!node.source_file) continue;
+    const norm = normalizeRelativePath(node.source_file).replace(/^\.\//, '');
+    const deg = node.degree ?? 1;
+    degreeByPath.set(norm, (degreeByPath.get(norm) ?? 0) + deg);
+    const slashIdx = norm.lastIndexOf('/');
+    const base = slashIdx === -1 ? norm : norm.slice(slashIdx + 1);
+    degreeByBasename.set(base, Math.max(degreeByBasename.get(base) ?? 0, deg));
+  }
+
+  return [...candidates]
+    .map((entry) => {
+      const norm = normalizeRelativePath(entry.relPath).replace(/^\.\//, '');
+      const isNoise = isLowPriorityNoiseFile(norm);
+      const exactDeg = degreeByPath.get(norm);
+      const slashIdx = norm.lastIndexOf('/');
+      const base = slashIdx === -1 ? norm : norm.slice(slashIdx + 1);
+      const graphDeg = exactDeg ?? (degreeByBasename.has(base) ? 1 : 0);
+      const score = (graphDeg > 0 ? 100 + graphDeg : 0) - (isNoise ? 200 : 0);
+      return { entry, score, isNoise };
+    })
+    .sort((a, b) => {
+      if (a.isNoise !== b.isNoise) return a.isNoise ? 1 : -1;
+      return b.score - a.score;
+    })
+    .map((item) => item.entry);
+}
+
+async function readDirectoryAllEntries(dirEntry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> {
+  const reader = dirEntry.createReader();
+  const all: FileSystemEntry[] = [];
+  let batch: FileSystemEntry[] = [];
+  do {
+    batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+      reader.readEntries(resolve, reject)
+    );
+    all.push(...batch);
+  } while (batch.length > 0);
+  return all;
+}
+
+async function mapWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const count = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (nextIdx < items.length) {
+      const current = items[nextIdx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
 }
 
 /**
@@ -133,27 +212,12 @@ async function traverseDropEntry(
     );
     out.push({ path: fullPath, file });
   } else if (entry.isDirectory) {
-    if (IGNORED_DIRS.has(entry.name)) return;
-    const dirEntry = entry as FileSystemDirectoryEntry;
-    const reader = dirEntry.createReader();
-
-    const readAllBatch = async (): Promise<FileSystemEntry[]> => {
-      const all: FileSystemEntry[] = [];
-      let batch: FileSystemEntry[] = [];
-      do {
-        batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        all.push(...batch);
-      } while (batch.length > 0);
-      return all;
-    };
-
-    const children = await readAllBatch();
+    if (isIgnoredDirName(entry.name)) return;
+    const children = await readDirectoryAllEntries(entry as FileSystemDirectoryEntry);
     const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-    for (const child of children) {
-      await traverseDropEntry(child, nextPrefix, out);
-    }
+    await mapWithConcurrency(children, DROP_TRAVERSAL_CONCURRENCY, (child) =>
+      traverseDropEntry(child, nextPrefix, out)
+    );
   }
 }
 
@@ -209,55 +273,40 @@ async function buildBundleFromEntries(
 
   const graph = parseGraphifyFiles(graphHtmlText, graphReportText);
 
-  const sourceFiles = new Map<string, string>();
-  const codeCandidates = entries
-    .filter((e) => isReadableSourceFile(e.relPath, e.file.size))
-    .slice(0, MAX_TOTAL_INDEXED_FILES);
+  const filteredCandidates = entries.filter((e) => isReadableSourceFile(e.relPath, e.file.size));
+  const codeCandidates = prioritizeCandidatesByGraph(filteredCandidates, graph).slice(
+    0,
+    MAX_TOTAL_INDEXED_FILES
+  );
 
+  const sourceFiles = new Map<string, string>();
+  const sourceFileHandles = new Map<string, File>();
+  const indexedFilePaths: string[] = [];
   const totalFiles = codeCandidates.length;
   const totalBytes = codeCandidates.reduce((sum, entry) => sum + entry.file.size, 0);
-  let processedFiles = 0;
-  let processedBytes = 0;
+
+  for (const entry of codeCandidates) {
+    sourceFileHandles.set(entry.relPath, entry.file);
+    indexedFilePaths.push(entry.relPath);
+  }
 
   onProgress?.({
-    processedFiles,
+    processedFiles: totalFiles,
     totalFiles,
-    processedBytes,
+    processedBytes: totalBytes,
     totalBytes,
   });
-
-  const CHUNK_SIZE = 30;
-  for (let i = 0; i < codeCandidates.length; i += CHUNK_SIZE) {
-    const chunk = codeCandidates.slice(i, i + CHUNK_SIZE);
-    await Promise.all(
-      chunk.map(async (entry) => {
-        try {
-          const text = await entry.file.text();
-          sourceFiles.set(entry.relPath, text);
-        } catch {
-          // Skip unreadable files quietly
-        } finally {
-          processedFiles += 1;
-          processedBytes += entry.file.size;
-        }
-      })
-    );
-    onProgress?.({
-      processedFiles,
-      totalFiles,
-      processedBytes,
-      totalBytes,
-    });
-  }
 
   return {
     projectFolderName: rootName,
     hasGraphHtml: true,
     hasGraphReport: true,
-    hasSourceCode: sourceFiles.size > 0,
+    hasSourceCode: sourceFileHandles.size > 0,
     graph,
     sourceFiles,
-    totalIndexedFiles: sourceFiles.size,
+    sourceFileHandles,
+    indexedFilePaths,
+    totalIndexedFiles: sourceFileHandles.size,
   };
 }
 
@@ -433,29 +482,14 @@ async function traverseDropEntryForStaging(
     out.push({ path: fullPath, file, size: file.size });
   } else if (entry.isDirectory) {
     const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (IGNORED_DIRS.has(entry.name)) {
+    if (isIgnoredDirName(entry.name)) {
       out.push({ path: nextPrefix, size: 0, isCollapsedIgnoredDir: true });
       return;
     }
-    const dirEntry = entry as FileSystemDirectoryEntry;
-    const reader = dirEntry.createReader();
-
-    const readAllBatch = async (): Promise<FileSystemEntry[]> => {
-      const all: FileSystemEntry[] = [];
-      let batch: FileSystemEntry[] = [];
-      do {
-        batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        all.push(...batch);
-      } while (batch.length > 0);
-      return all;
-    };
-
-    const children = await readAllBatch();
-    for (const child of children) {
-      await traverseDropEntryForStaging(child, nextPrefix, out);
-    }
+    const children = await readDirectoryAllEntries(entry as FileSystemDirectoryEntry);
+    await mapWithConcurrency(children, DROP_TRAVERSAL_CONCURRENCY, (child) =>
+      traverseDropEntryForStaging(child, nextPrefix, out)
+    );
   }
 }
 
@@ -501,71 +535,112 @@ export async function buildBundleFromStagedProject(
   excludedPaths: Set<string>,
   onProgress?: (progress: FolderReadProgress) => void
 ): Promise<LoadedProjectBundle> {
-  const [graphHtmlText, graphReportText] = await Promise.all([
-    staged.graphHtmlFile.text(),
-    staged.graphReportFile.text(),
-  ]);
-
-  const rawGraph = parseGraphifyFiles(graphHtmlText, graphReportText);
-  const graph = filterGraphByExcludedPaths(rawGraph, excludedPaths);
-
-  const sourceFiles = new Map<string, string>();
-  const codeCandidates = staged.entries
-    .filter(
-      (e): e is StagedFileEntry & { file: File } =>
-        Boolean(e.file) &&
-        !e.isCollapsedIgnoredDir &&
-        !e.isRequired &&
-        !isPathExcludedBySelection(e.relPath, excludedPaths) &&
-        isReadableSourceFile(e.relPath, e.size)
-    )
-    .slice(0, MAX_TOTAL_INDEXED_FILES);
-
-  const totalFiles = codeCandidates.length;
-  const totalBytes = codeCandidates.reduce((sum, entry) => sum + entry.size, 0);
-  let processedFiles = 0;
-  let processedBytes = 0;
-
-  onProgress?.({
-    processedFiles,
-    totalFiles,
-    processedBytes,
-    totalBytes,
+  const cacheFingerprint = computeProjectFingerprint({
+    projectFolderName: staged.projectFolderName,
+    graphHtmlSize: staged.graphHtmlFile.size,
+    graphHtmlLastModified: staged.graphHtmlFile.lastModified,
+    graphReportSize: staged.graphReportFile.size,
+    graphReportLastModified: staged.graphReportFile.lastModified,
+    excludedPaths,
   });
 
-  const CHUNK_SIZE = 30;
-  for (let i = 0; i < codeCandidates.length; i += CHUNK_SIZE) {
-    const chunk = codeCandidates.slice(i, i + CHUNK_SIZE);
-    await Promise.all(
-      chunk.map(async (entry) => {
-        try {
-          const text = await entry.file.text();
-          sourceFiles.set(entry.relPath, text);
-        } catch {
-          // Skip unreadable files quietly
-        } finally {
-          processedFiles += 1;
-          processedBytes += entry.size;
-        }
-      })
-    );
-    onProgress?.({
-      processedFiles,
-      totalFiles,
-      processedBytes,
-      totalBytes,
+  let graph = await getCachedParsedGraph(cacheFingerprint);
+  if (!graph) {
+    graph = await parseGraphifyInWorkerOrFallback({
+      graphHtmlFile: staged.graphHtmlFile,
+      graphReportFile: staged.graphReportFile,
+      excludedPaths,
     });
+    void setCachedParsedGraph(cacheFingerprint, graph);
   }
+
+  const filteredCandidates = staged.entries.filter(
+    (e): e is StagedFileEntry & { file: File } =>
+      Boolean(e.file) &&
+      !e.isCollapsedIgnoredDir &&
+      !e.isRequired &&
+      !isPathExcludedBySelection(e.relPath, excludedPaths) &&
+      isReadableSourceFile(e.relPath, e.size)
+  );
+  const codeCandidates = prioritizeCandidatesByGraph(filteredCandidates, graph).slice(
+    0,
+    MAX_TOTAL_INDEXED_FILES
+  );
+
+  // Lazy-index lightweight File handles instead of eagerly loading thousands of files into RAM
+  const sourceFiles = new Map<string, string>();
+  const sourceFileHandles = new Map<string, File>();
+  const indexedFilePaths: string[] = [];
+  const totalFiles = codeCandidates.length;
+  const totalBytes = codeCandidates.reduce((sum, entry) => sum + entry.size, 0);
+
+  for (const entry of codeCandidates) {
+    sourceFileHandles.set(entry.relPath, entry.file);
+    indexedFilePaths.push(entry.relPath);
+  }
+
+  onProgress?.({
+    processedFiles: totalFiles,
+    totalFiles,
+    processedBytes: totalBytes,
+    totalBytes,
+  });
 
   return {
     projectFolderName: staged.projectFolderName,
     hasGraphHtml: true,
     hasGraphReport: true,
-    hasSourceCode: sourceFiles.size > 0,
+    hasSourceCode: sourceFileHandles.size > 0,
     graph,
     sourceFiles,
-    totalIndexedFiles: sourceFiles.size,
+    sourceFileHandles,
+    indexedFilePaths,
+    cacheFingerprint,
+    totalIndexedFiles: sourceFileHandles.size,
   };
+}
+
+function buildBasenameIndex<T>(map: Map<string, T>): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  for (const key of map.keys()) {
+    const slashIdx = key.lastIndexOf('/');
+    const base = slashIdx === -1 ? key : key.slice(slashIdx + 1);
+    const list = index.get(base) ?? [];
+    list.push(key);
+    index.set(base, list);
+  }
+  return index;
+}
+
+function resolveKeyInMap<T>(
+  targetPath: string,
+  map: Map<string, T>,
+  basenameIndex?: Map<string, string[]>
+): string | null {
+  if (!targetPath || map.size === 0) return null;
+  const normalized = normalizeRelativePath(targetPath).replace(/^\.\//, '');
+  if (map.has(normalized)) return normalized;
+
+  if (basenameIndex) {
+    const slashIdx = normalized.lastIndexOf('/');
+    const base = slashIdx === -1 ? normalized : normalized.slice(slashIdx + 1);
+    const candidates = basenameIndex.get(base);
+    if (candidates) {
+      for (const key of candidates) {
+        if (key.endsWith(`/${normalized}`) || normalized.endsWith(`/${key}`)) {
+          return key;
+        }
+      }
+    }
+    return null;
+  }
+
+  for (const key of map.keys()) {
+    if (key.endsWith(`/${normalized}`) || normalized.endsWith(`/${key}`)) {
+      return key;
+    }
+  }
+  return null;
 }
 
 /**
@@ -573,37 +648,111 @@ export async function buildBundleFromStagedProject(
  */
 export function resolveSourceFileContent(
   targetPath: string,
-  sourceFiles: Map<string, string>
+  sourceFiles: Map<string, string>,
+  basenameIndex?: Map<string, string[]>
 ): { path: string; content: string } | null {
-  if (!targetPath || sourceFiles.size === 0) return null;
-  const normalized = normalizeRelativePath(targetPath).replace(/^\.\//, '');
+  const key = resolveKeyInMap(targetPath, sourceFiles, basenameIndex);
+  if (!key) return null;
+  const content = sourceFiles.get(key);
+  if (content === undefined) return null;
+  return { path: key, content };
+}
 
-  const exact = sourceFiles.get(normalized);
-  if (exact !== undefined) {
-    return { path: normalized, content: exact };
-  }
-
-  for (const [key, value] of sourceFiles.entries()) {
-    if (key.endsWith(`/${normalized}`) || normalized.endsWith(`/${key}`)) {
-      return { path: key, content: value };
-    }
-  }
-
-  return null;
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
- * Collects relevant source code files for a selected feature subgraph,
- * formatting lines with 1-based line numbers so Gemini cites accurate line numbers.
+ * Extracts a compact, line-numbered slice from a source file. For large files (> maxLines),
+ * anchors around the actual symbol declaration/usage lines found in the graph instead of
+ * blindly cutting off at the imports at the top of the file.
  */
-export function collectFeatureSourceContext(
+export function extractSymbolAnchoredLines(
+  content: string,
+  symbolNames: string[],
+  maxLines: number
+): string {
+  const allLines = content.split(/\r?\n/);
+  if (allLines.length <= maxLines) {
+    return allLines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
+  }
+
+  const cleanSymbols = Array.from(
+    new Set(
+      symbolNames
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 3 && !/^[./]/.test(s) && !s.includes('/'))
+    )
+  ).slice(0, 12);
+
+  if (cleanSymbols.length > 0) {
+    const matchedLineIndices: number[] = [];
+    const declPatterns = cleanSymbols.map((sym) => {
+      const esc = escapeRegExp(sym);
+      return {
+        decl: new RegExp(
+          `(?:^|\\b)(?:export\\s+)?(?:async\\s+)?(?:function|class|const|let|var|def|func|fn|interface|type|public|private|protected)\\s+${esc}\\b|\\b${esc}\\s*\\(`,
+          'i'
+        ),
+        any: new RegExp(`\\b${esc}\\b`),
+      };
+    });
+
+    for (let i = 0; i < allLines.length; i++) {
+      const line = allLines[i];
+      if (declPatterns.some((p) => p.decl.test(line))) {
+        matchedLineIndices.push(i);
+        if (matchedLineIndices.length >= 3) break;
+      }
+    }
+
+    if (matchedLineIndices.length === 0) {
+      for (let i = 0; i < allLines.length; i++) {
+        const line = allLines[i];
+        if (declPatterns.some((p) => p.any.test(line))) {
+          matchedLineIndices.push(i);
+          if (matchedLineIndices.length >= 2) break;
+        }
+      }
+    }
+
+    // Only apply anchored windowing if the match lies past the normal top slice
+    const firstMatch = matchedLineIndices[0];
+    if (firstMatch !== undefined && firstMatch > Math.floor(maxLines * 0.55)) {
+      const headerCount = Math.min(12, Math.max(6, Math.floor(maxLines * 0.12)));
+      const windowBudget = Math.max(20, maxLines - headerCount - 2);
+      const halfBefore = Math.floor(windowBudget * 0.25);
+      const startIdx = Math.max(headerCount, firstMatch - halfBefore);
+      const endIdx = Math.min(allLines.length, startIdx + windowBudget);
+
+      const parts: string[] = [];
+      for (let i = 0; i < headerCount; i++) {
+        parts.push(`${i + 1}: ${allLines[i]}`);
+      }
+      parts.push(`... (lines ${headerCount + 1}-${startIdx} omitted) ...`);
+      for (let i = startIdx; i < endIdx; i++) {
+        parts.push(`${i + 1}: ${allLines[i]}`);
+      }
+      return parts.join('\n');
+    }
+  }
+
+  return allLines
+    .slice(0, maxLines)
+    .map((line, idx) => `${idx + 1}: ${line}`)
+    .join('\n');
+}
+
+function collectFeatureCandidatesAndSymbols(
   subgraphNodes: GraphNode[],
-  feature: ProjectFeature,
-  sourceFiles: Map<string, string>,
-  limits?: { maxFiles?: number; maxTotalChars?: number }
-): Record<string, string> {
+  feature: ProjectFeature
+): {
+  candidates: Array<{ filePath: string; maxLines: number }>;
+  symbolsByFile: Map<string, string[]>;
+} {
   const candidates: Array<{ filePath: string; maxLines: number }> = [];
   const seenCandidates = new Set<string>();
+  const symbolsByFile = new Map<string, string[]>();
 
   const pushCandidate = (filePath: string | undefined, maxLines: number) => {
     if (!filePath || shouldIgnorePath(filePath)) return;
@@ -619,10 +768,44 @@ export function collectFeatureSourceContext(
   }
   for (const node of subgraphNodes) {
     if (node.source_file && !node.source_file.endsWith('package.json')) {
-      pushCandidate(node.source_file, 85);
+      const norm = normalizeRelativePath(node.source_file).replace(/^\.\//, '');
+      pushCandidate(norm, 85);
+      if (node.label) {
+        const list = symbolsByFile.get(norm) ?? [];
+        list.push(node.label);
+        symbolsByFile.set(norm, list);
+      }
     }
   }
 
+  return { candidates, symbolsByFile };
+}
+
+function gatherSymbolsForResolvedFile(
+  requestedPath: string,
+  resolvedPath: string,
+  symbolsByFile: Map<string, string[]>
+): string[] {
+  const exact = symbolsByFile.get(requestedPath);
+  const resolved = symbolsByFile.get(resolvedPath);
+  if (exact && resolved && requestedPath !== resolvedPath) {
+    return [...exact, ...resolved];
+  }
+  return exact ?? resolved ?? [];
+}
+
+/**
+ * Collects relevant source code files for a selected feature subgraph (sync, preloaded maps),
+ * formatting lines with 1-based line numbers and symbol-anchored windows on large files.
+ */
+export function collectFeatureSourceContext(
+  subgraphNodes: GraphNode[],
+  feature: ProjectFeature,
+  sourceFiles: Map<string, string>,
+  limits?: { maxFiles?: number; maxTotalChars?: number }
+): Record<string, string> {
+  const { candidates, symbolsByFile } = collectFeatureCandidatesAndSymbols(subgraphNodes, feature);
+  const basenameIndex = buildBasenameIndex(sourceFiles);
   const result: Record<string, string> = {};
   let totalChars = 0;
   const MAX_FILES = limits?.maxFiles ?? 6;
@@ -630,11 +813,73 @@ export function collectFeatureSourceContext(
 
   for (const { filePath, maxLines } of candidates) {
     if (Object.keys(result).length >= MAX_FILES || totalChars >= MAX_TOTAL_CHARS) break;
-    const resolved = resolveSourceFileContent(filePath, sourceFiles);
+    const resolved = resolveSourceFileContent(filePath, sourceFiles, basenameIndex);
     if (!resolved || result[resolved.path] !== undefined) continue;
 
-    const lines = resolved.content.split(/\r?\n/).slice(0, maxLines);
-    const numbered = lines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
+    const syms = gatherSymbolsForResolvedFile(filePath, resolved.path, symbolsByFile);
+    const numbered = extractSymbolAnchoredLines(resolved.content, syms, maxLines);
+
+    const remaining = MAX_TOTAL_CHARS - totalChars;
+    if (numbered.length <= remaining) {
+      result[resolved.path] = numbered;
+      totalChars += numbered.length;
+    } else if (Object.keys(result).length === 0 || remaining >= 1_200) {
+      result[resolved.path] = numbered.slice(0, remaining);
+      totalChars += remaining;
+      break;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Lazily reads ONLY the 5-6 needed source files from `sourceFileHandles` (caching them
+ * into `sourceFiles`) so massive repositories never consume hundreds of MB of RAM up front.
+ */
+export async function collectFeatureSourceContextAsync(
+  subgraphNodes: GraphNode[],
+  feature: ProjectFeature,
+  sourceFiles: Map<string, string>,
+  sourceFileHandles?: Map<string, File>,
+  limits?: { maxFiles?: number; maxTotalChars?: number }
+): Promise<Record<string, string>> {
+  if (!sourceFileHandles || sourceFileHandles.size === 0) {
+    return collectFeatureSourceContext(subgraphNodes, feature, sourceFiles, limits);
+  }
+
+  const { candidates, symbolsByFile } = collectFeatureCandidatesAndSymbols(subgraphNodes, feature);
+  const handleBasenameIndex = buildBasenameIndex(sourceFileHandles);
+  const textBasenameIndex = buildBasenameIndex(sourceFiles);
+  const result: Record<string, string> = {};
+  let totalChars = 0;
+  const MAX_FILES = limits?.maxFiles ?? 6;
+  const MAX_TOTAL_CHARS = limits?.maxTotalChars ?? 24_000;
+
+  for (const { filePath, maxLines } of candidates) {
+    if (Object.keys(result).length >= MAX_FILES || totalChars >= MAX_TOTAL_CHARS) break;
+
+    let resolved = resolveSourceFileContent(filePath, sourceFiles, textBasenameIndex);
+    if (!resolved) {
+      const handleKey = resolveKeyInMap(filePath, sourceFileHandles, handleBasenameIndex);
+      if (handleKey) {
+        const handle = sourceFileHandles.get(handleKey);
+        if (handle) {
+          try {
+            const text = await handle.text();
+            sourceFiles.set(handleKey, text);
+            resolved = { path: handleKey, content: text };
+          } catch {
+            continue;
+          }
+        }
+      }
+    }
+
+    if (!resolved || result[resolved.path] !== undefined) continue;
+
+    const syms = gatherSymbolsForResolvedFile(filePath, resolved.path, symbolsByFile);
+    const numbered = extractSymbolAnchoredLines(resolved.content, syms, maxLines);
 
     const remaining = MAX_TOTAL_CHARS - totalChars;
     if (numbered.length <= remaining) {

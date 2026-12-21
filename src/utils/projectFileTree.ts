@@ -1,5 +1,5 @@
 import type { ParsedGraph } from '../types/graphify';
-import { IGNORED_DIRS, normalizePathSlashes, shouldIgnorePath } from './pathFilter';
+import { isIgnoredDirName, normalizePathSlashes, shouldIgnorePath } from './pathFilter';
 
 export type IgnoreReason = 'dependency-dir' | 'build-dir' | 'vcs-dir' | 'cache-dir' | 'lockfile';
 
@@ -92,27 +92,28 @@ export function classifyDirName(dirName: string): {
   isRecommendedExclude: boolean;
   reason?: IgnoreReason;
 } {
-  if (IGNORED_DIRS.has(dirName)) {
+  const lowerDir = dirName.toLowerCase();
+  if (isIgnoredDirName(dirName)) {
     let reason: IgnoreReason = 'dependency-dir';
-    if (dirName === '.git' || dirName === '.idea' || dirName === '.vscode') {
+    if (lowerDir === '.git' || lowerDir === '.idea' || lowerDir === '.vscode') {
       reason = 'vcs-dir';
     } else if (
-      dirName === 'dist' ||
-      dirName === 'build' ||
-      dirName === 'out' ||
-      dirName === '.next' ||
-      dirName === '.nuxt' ||
-      dirName === '.svelte-kit' ||
-      dirName === 'target'
+      lowerDir === 'dist' ||
+      lowerDir === 'build' ||
+      lowerDir === 'out' ||
+      lowerDir === '.next' ||
+      lowerDir === '.nuxt' ||
+      lowerDir === '.svelte-kit' ||
+      lowerDir === 'target'
     ) {
       reason = 'build-dir';
     } else if (
-      dirName === '.turbo' ||
-      dirName === '.cache' ||
-      dirName === 'coverage' ||
-      dirName === '__pycache__' ||
-      dirName === '.pnpm-store' ||
-      dirName === '.yarn'
+      lowerDir === '.turbo' ||
+      lowerDir === '.cache' ||
+      lowerDir === 'coverage' ||
+      lowerDir === '__pycache__' ||
+      lowerDir === '.pnpm-store' ||
+      lowerDir === '.yarn'
     ) {
       reason = 'cache-dir';
     }
@@ -372,6 +373,24 @@ export function getDefaultExcludedPaths(tree: FileTreeNode[]): Set<string> {
 }
 
 /**
+ * Checks whether a path or any of its ancestor directories is present in `excludedPaths`.
+ */
+function hasExplicitExcludedAncestorOrSelf(
+  rawPath: string,
+  excludedPaths: Set<string>
+): boolean {
+  if (!rawPath || excludedPaths.size === 0) return false;
+  const norm = normalizePathSlashes(rawPath).replace(/^\.\//, '');
+  if (excludedPaths.has(norm)) return true;
+  let slash = norm.indexOf('/');
+  while (slash !== -1) {
+    if (excludedPaths.has(norm.slice(0, slash))) return true;
+    slash = norm.indexOf('/', slash + 1);
+  }
+  return false;
+}
+
+/**
  * Collects all user-toggleable leaf paths under a tree node.
  * Skips required Graphify files and auto-locked IGNORED_DIRS.
  */
@@ -387,27 +406,6 @@ export function collectToggleableLeafPaths(node: FileTreeNode): string[] {
   return out;
 }
 
-export function getNodeCheckState(
-  node: FileTreeNode,
-  excludedPaths: Set<string>
-): NodeCheckState {
-  if (node.isRequired) return 'checked';
-  if (node.isAutoLockedIgnore) return 'unchecked';
-  const leaves = collectToggleableLeafPaths(node);
-  if (leaves.length === 0) {
-    // Folder containing only required files or only auto-locked ignored dirs
-    const hasRequiredDescendant = hasDescendantMatching(node, (n) => n.isRequired);
-    return hasRequiredDescendant ? 'checked' : 'unchecked';
-  }
-  let excludedCount = 0;
-  for (const p of leaves) {
-    if (excludedPaths.has(p)) excludedCount += 1;
-  }
-  if (excludedCount === 0) return 'checked';
-  if (excludedCount === leaves.length) return 'unchecked';
-  return 'indeterminate';
-}
-
 function hasDescendantMatching(
   node: FileTreeNode,
   predicate: (n: FileTreeNode) => boolean
@@ -419,20 +417,181 @@ function hasDescendantMatching(
   return false;
 }
 
+function nodeContainsRequiredDescendant(node: FileTreeNode): boolean {
+  if (node.isRequired) return true;
+  if (node.kind === 'file' || node.isCollapsedIgnoredDir) return false;
+  return hasDescendantMatching(node, (n) => n.isRequired);
+}
+
+/**
+ * Computes tri-state check status for every visible node in a single bottom-up pass
+ * (avoids repeated O(subtree) recursion on every TreeRow render in large repos).
+ */
+export function buildNodeCheckStateMap(
+  tree: FileTreeNode[],
+  excludedPaths: Set<string>
+): Map<string, NodeCheckState> {
+  const states = new Map<string, NodeCheckState>();
+
+  const walk = (
+    node: FileTreeNode,
+    ancestorExcluded: boolean
+  ): { totalToggleable: number; excludedToggleable: number; hasRequired: boolean } => {
+    if (node.isRequired) {
+      states.set(node.path, 'checked');
+      return { totalToggleable: 0, excludedToggleable: 0, hasRequired: true };
+    }
+    if (node.isAutoLockedIgnore) {
+      states.set(node.path, 'unchecked');
+      return { totalToggleable: 0, excludedToggleable: 0, hasRequired: false };
+    }
+
+    const selfExcluded = ancestorExcluded || excludedPaths.has(node.path);
+
+    if (node.kind === 'file' || node.isCollapsedIgnoredDir) {
+      states.set(node.path, selfExcluded ? 'unchecked' : 'checked');
+      return {
+        totalToggleable: 1,
+        excludedToggleable: selfExcluded ? 1 : 0,
+        hasRequired: false,
+      };
+    }
+
+    let totalToggleable = 0;
+    let excludedToggleable = 0;
+    let hasRequired = false;
+    for (const child of node.children) {
+      const res = walk(child, selfExcluded);
+      totalToggleable += res.totalToggleable;
+      excludedToggleable += res.excludedToggleable;
+      if (res.hasRequired) hasRequired = true;
+    }
+
+    if (totalToggleable === 0) {
+      states.set(node.path, hasRequired ? 'checked' : 'unchecked');
+    } else if (excludedToggleable === 0) {
+      states.set(node.path, 'checked');
+    } else if (excludedToggleable === totalToggleable) {
+      states.set(node.path, 'unchecked');
+    } else {
+      states.set(node.path, 'indeterminate');
+    }
+
+    return { totalToggleable, excludedToggleable, hasRequired };
+  };
+
+  for (const root of tree) {
+    walk(root, false);
+  }
+  return states;
+}
+
+export function getNodeCheckState(
+  node: FileTreeNode,
+  excludedPaths: Set<string>
+): NodeCheckState {
+  if (node.isRequired) return 'checked';
+  if (node.isAutoLockedIgnore) return 'unchecked';
+  const map = buildNodeCheckStateMap([node], excludedPaths);
+  const direct = map.get(node.path);
+  if (direct && !hasExplicitExcludedAncestorOrSelf(node.path, excludedPaths)) {
+    return direct;
+  }
+  if (hasExplicitExcludedAncestorOrSelf(node.path, excludedPaths)) {
+    return nodeContainsRequiredDescendant(node) ? 'indeterminate' : 'unchecked';
+  }
+  return direct ?? 'unchecked';
+}
+
+/**
+ * Expands any ancestor folder-prefix exclusions down to `targetPath` so a single
+ * child file/subfolder can be re-enabled without breaking siblings' exclusion state.
+ */
+function expandExcludedAncestorsForTarget(
+  tree: FileTreeNode[],
+  targetPath: string,
+  excluded: Set<string>
+): void {
+  const parts = normalizePathSlashes(targetPath).split('/').filter(Boolean);
+  let ancestorPath = '';
+  const ancestorPrefixes: string[] = [];
+  for (let i = 0; i < parts.length - 1; i++) {
+    ancestorPath = ancestorPath ? `${ancestorPath}/${parts[i]}` : parts[i];
+    if (excluded.has(ancestorPath)) {
+      ancestorPrefixes.push(ancestorPath);
+    }
+  }
+  if (ancestorPrefixes.length === 0) return;
+
+  const findNode = (nodes: FileTreeNode[], goal: string): FileTreeNode | null => {
+    for (const n of nodes) {
+      if (n.path === goal) return n;
+      if (goal.startsWith(`${n.path}/`) && n.children.length > 0) {
+        const hit = findNode(n.children, goal);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  for (const anc of ancestorPrefixes) {
+    excluded.delete(anc);
+    const ancNode = findNode(tree, anc);
+    if (!ancNode) continue;
+    let cursor: FileTreeNode | undefined = ancNode;
+    while (cursor && cursor.path !== targetPath) {
+      for (const child of cursor.children) {
+        if (child.isRequired || child.isAutoLockedIgnore) continue;
+        if (child.path === targetPath) {
+          cursor = child;
+          break;
+        }
+        if (targetPath.startsWith(`${child.path}/`)) {
+          cursor = child;
+        } else {
+          excluded.add(child.path);
+        }
+      }
+      if (cursor === ancNode) break;
+    }
+  }
+}
+
 export function toggleTreeNodeSelection(
   node: FileTreeNode,
-  currentExcluded: Set<string>
+  currentExcluded: Set<string>,
+  fullTree?: FileTreeNode[]
 ): Set<string> {
   const next = new Set(currentExcluded);
-  const leaves = collectToggleableLeafPaths(node);
-  if (leaves.length === 0) return next;
+  if (node.isRequired || node.isAutoLockedIgnore) return next;
 
   const state = getNodeCheckState(node, currentExcluded);
-  // If fully checked -> uncheck all; if unchecked or indeterminate -> check all
+  const canUseFolderPrefix =
+    node.kind === 'folder' && !node.isCollapsedIgnoredDir && !nodeContainsRequiredDescendant(node);
+
+  // If fully checked -> exclude (using a single folder prefix entry whenever safe!)
   if (state === 'checked') {
-    for (const p of leaves) next.add(p);
-  } else {
-    for (const p of leaves) next.delete(p);
+    if (canUseFolderPrefix) {
+      const prefix = `${node.path}/`;
+      for (const p of Array.from(next)) {
+        if (p.startsWith(prefix)) next.delete(p);
+      }
+      next.add(node.path);
+    } else {
+      const leaves = collectToggleableLeafPaths(node);
+      for (const p of leaves) next.add(p);
+    }
+    return next;
+  }
+
+  // Otherwise (unchecked or indeterminate) -> re-include cleanly
+  if (fullTree) {
+    expandExcludedAncestorsForTarget(fullTree, node.path, next);
+  }
+  next.delete(node.path);
+  const prefix = `${node.path}/`;
+  for (const p of Array.from(next)) {
+    if (p.startsWith(prefix)) next.delete(p);
   }
   return next;
 }
@@ -451,8 +610,13 @@ export function setAllToggleableSelection(
         continue;
       }
       if (!includeAll) {
-        const leaves = collectToggleableLeafPaths(node);
-        for (const p of leaves) next.add(p);
+        if (node.kind === 'folder' && !node.isCollapsedIgnoredDir && !nodeContainsRequiredDescendant(node)) {
+          next.add(node.path);
+        } else if (node.kind === 'file' || node.isCollapsedIgnoredDir) {
+          if (!node.isRequired) next.add(node.path);
+        } else if (node.children.length > 0) {
+          walk(node.children);
+        }
       }
     }
   };
@@ -522,7 +686,7 @@ export function computeTreeSelectionStats(
   let autoIgnoredDirs = 0;
   let autoIgnoredFiles = 0;
 
-  const walk = (nodes: FileTreeNode[]) => {
+  const walk = (nodes: FileTreeNode[], ancestorExcluded: boolean) => {
     for (const node of nodes) {
       if (node.isAutoLockedIgnore) {
         if (node.kind === 'folder') {
@@ -534,6 +698,7 @@ export function computeTreeSelectionStats(
         excludedBytes += node.size;
         continue;
       }
+      const selfExcluded = ancestorExcluded || excludedPaths.has(node.path);
       if (node.kind === 'file') {
         if (node.isRequired) {
           includedFiles += 1;
@@ -541,7 +706,7 @@ export function computeTreeSelectionStats(
           continue;
         }
         totalSelectableFiles += 1;
-        if (excludedPaths.has(node.path)) {
+        if (selfExcluded) {
           excludedSelectableFiles += 1;
           excludedBytes += node.size;
         } else {
@@ -551,12 +716,12 @@ export function computeTreeSelectionStats(
         continue;
       }
       if (node.children.length > 0) {
-        walk(node.children);
+        walk(node.children, selfExcluded);
       }
     }
   };
 
-  walk(tree);
+  walk(tree, false);
 
   return {
     totalSelectableFiles,
@@ -590,7 +755,7 @@ export function isPathExcludedBySelection(
 
 /**
  * Removes nodes and dangling edges whose `source_file` matches a user-excluded path,
- * so excluded files/folders never leak into the AI project digest or feature graphs.
+ * using basename/ancestor indexes so filtering stays fast even on huge graphs.
  */
 export function filterGraphByExcludedPaths(
   graph: ParsedGraph,
@@ -598,19 +763,72 @@ export function filterGraphByExcludedPaths(
 ): ParsedGraph {
   if (excludedPaths.size === 0) return graph;
 
-  const keptNodes = graph.nodes.filter((node) => {
-    if (!node.source_file) return true;
-    const normSource = normalizePathSlashes(node.source_file).replace(/^\.\//, '');
-    if (isPathExcludedBySelection(normSource, excludedPaths)) {
-      return false;
+  const normalizedExcluded = new Set<string>();
+  const excludedByLastSegment = new Map<string, string[]>();
+  const excludedAncestors = new Set<string>();
+
+  for (const raw of excludedPaths) {
+    const norm = normalizePathSlashes(raw).replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!norm) continue;
+    normalizedExcluded.add(norm);
+
+    const lastSlash = norm.lastIndexOf('/');
+    const lastSeg = lastSlash === -1 ? norm : norm.slice(lastSlash + 1);
+    const list = excludedByLastSegment.get(lastSeg) ?? [];
+    list.push(norm);
+    excludedByLastSegment.set(lastSeg, list);
+
+    let slash = norm.indexOf('/');
+    while (slash !== -1) {
+      excludedAncestors.add(norm.slice(0, slash));
+      slash = norm.indexOf('/', slash + 1);
     }
-    // Also handle cases where Graphify omits or adds a leading prefix
-    for (const ex of excludedPaths) {
-      if (normSource.endsWith(`/${ex}`) || ex.endsWith(`/${normSource}`)) {
-        return false;
+  }
+
+  const isNodeExcluded = (rawSource: string): boolean => {
+    if (shouldIgnorePath(rawSource)) return true;
+    const normSource = normalizePathSlashes(rawSource).replace(/^\.\//, '');
+    if (normalizedExcluded.has(normSource)) return true;
+
+    // Check every ancestor segment in O(depth)
+    const parts = normSource.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < parts.length; i++) {
+      prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+      if (normalizedExcluded.has(prefix)) return true;
+      // Check suffix-matching folder exclusions only when last segment matches
+      const segCandidates = excludedByLastSegment.get(parts[i]);
+      if (segCandidates) {
+        for (const ex of segCandidates) {
+          if (prefix.endsWith(`/${ex}`) || ex.endsWith(`/${prefix}`)) {
+            return true;
+          }
+        }
       }
     }
-    return true;
+
+    // Handle case where Graphify omits a leading prefix of an excluded path
+    if (excludedAncestors.has(normSource)) {
+      return false;
+    }
+    const lastSeg = parts[parts.length - 1];
+    if (lastSeg) {
+      const candidates = excludedByLastSegment.get(lastSeg);
+      if (candidates) {
+        for (const ex of candidates) {
+          if (normSource.endsWith(`/${ex}`) || ex.endsWith(`/${normSource}`)) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  };
+
+  const keptNodes = graph.nodes.filter((node) => {
+    if (!node.source_file) return true;
+    return !isNodeExcluded(node.source_file);
   });
 
   const validIds = new Set(keptNodes.map((n) => n.id));

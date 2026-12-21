@@ -64,6 +64,7 @@ interface ProjectOpenerProps {
   onChangeExcludedPaths: (next: Set<string>) => void;
   onStartStagedAnalysis: () => void;
   onCancelStagedProject: () => void;
+  onCancelAnalysis?: () => void;
 }
 
 const PLAN_ICONS: Record<ReasoningLevel, React.ReactNode> = {
@@ -86,6 +87,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
   onChangeExcludedPaths,
   onStartStagedAnalysis,
   onCancelStagedProject,
+  onCancelAnalysis,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
@@ -466,13 +468,26 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                       {getAiAnalysisStageLabel(aiProgress)}
                     </p>
                   </div>
-                  <span
-                    data-testid="ai-progress-percent"
-                    className="text-sm font-bold font-mono tabular-nums text-sky-700 dark:text-sky-400"
-                    dir="ltr"
-                  >
-                    {aiProgress.percent}%
-                  </span>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span
+                      data-testid="ai-progress-percent"
+                      className="text-sm font-bold font-mono tabular-nums text-sky-700 dark:text-sky-400"
+                      dir="ltr"
+                    >
+                      {aiProgress.percent}%
+                    </span>
+                    {onCancelAnalysis && (
+                      <button
+                        type="button"
+                        data-testid="cancel-analysis-button"
+                        onClick={onCancelAnalysis}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-red-50 hover:border-red-200 hover:text-red-700 dark:hover:bg-red-950/50 dark:hover:border-red-800 dark:hover:text-red-300 text-xs font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>لغو</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div

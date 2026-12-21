@@ -92,7 +92,7 @@ test('streamProjectAnalysisAcrossProviders retries OpenAI compat params on 400 (
         provider: 'openai',
         apiKey: 'sk-test',
         baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4',
+        model: 'gpt-4o',
         usedServerFallbackKey: false,
       },
       defaultAiClient: dummyAi,
@@ -108,6 +108,7 @@ test('streamProjectAnalysisAcrossProviders retries OpenAI compat params on 400 (
 
     assert.equal(seenBodies.length, 3);
     assert.deepEqual(seenBodies[0].response_format, { type: 'json_object' });
+    assert.equal(seenBodies[0].max_tokens, 16384);
     assert.equal(seenBodies[1].response_format, undefined);
     assert.equal(seenBodies[2].max_tokens, 4096);
     assert.deepEqual(JSON.parse(result), { projectTitle: 'سازگار 4096' });
@@ -525,6 +526,239 @@ test('streamProjectAnalysisAcrossProviders surfaces clear error on OpenAI conten
         }),
       /content_filter/
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+import { synthesizeSpeechWithOpenAi } from './serverProviders.ts';
+
+test('streamProjectAnalysisAcrossProviders falls back to /v1/responses on Responses-only errors and ignores reasoning items', async () => {
+  const originalFetch = globalThis.fetch;
+  const calledUrls: string[] = [];
+  globalThis.fetch = (async (url) => {
+    calledUrls.push(String(url));
+    if (String(url).endsWith('/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          error: { message: 'This model is only supported in v1/responses and not in v1/chat/completions.' },
+        }),
+        { status: 404, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        status: 'completed',
+        output: [
+          {
+            type: 'reasoning',
+            content: [{ type: 'summary_text', text: 'internal thought without json' }],
+          },
+          {
+            type: 'message',
+            content: [{ type: 'output_text', text: '{"projectTitle":"مدل Responses","features":[]}' }],
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-5-preview-custom',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'medium',
+      schema: { type: 'object' },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    });
+
+    assert.deepEqual(calledUrls, [
+      'https://api.openai.com/v1/chat/completions',
+      'https://api.openai.com/v1/responses',
+    ]);
+    assert.deepEqual(JSON.parse(result), { projectTitle: 'مدل Responses', features: [] });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('sendOpenAiChatRequest does not strip response_format when only reasoning_effort is unsupported and clamps exact token limit', async () => {
+  const originalFetch = globalThis.fetch;
+  const seenBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    seenBodies.push(body);
+    if (body.reasoning_effort) {
+      return new Response(
+        JSON.stringify({
+          error: { message: "Unsupported parameter: 'reasoning_effort' is not supported." },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if ((body.max_completion_tokens as number) > 2048) {
+      return new Response(
+        JSON.stringify({
+          error: { message: 'max_completion_tokens supports at most 2048 for this deployment' },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: '{"projectTitle":"دقیق","features":[]}' } }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-5',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'high',
+      schema: { type: 'object' },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    });
+
+    assert.equal(seenBodies.length, 3);
+    assert.deepEqual(seenBodies[1].response_format, { type: 'json_object' });
+    assert.equal(seenBodies[1].reasoning_effort, undefined);
+    assert.equal(seenBodies[2].max_completion_tokens, 2048);
+    assert.deepEqual(seenBodies[2].response_format, { type: 'json_object' });
+    assert.equal(JSON.parse(result).projectTitle, 'دقیق');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamProjectAnalysisAcrossProviders downgrades reasoning_effort from high to low on finish_reason=length retry', async () => {
+  const originalFetch = globalThis.fetch;
+  const efforts: Array<unknown> = [];
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    efforts.push(body.reasoning_effort);
+    if (efforts.length === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'length', message: { content: '' } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: '{"projectTitle":"موفق با تلاش دوم","features":[]}' },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-5',
+        usedServerFallbackKey: false,
+      },
+      defaultAiClient: dummyAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'high',
+      schema: { type: 'object' },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    });
+
+    assert.deepEqual(efforts, ['high', 'low']);
+    assert.equal(JSON.parse(result).projectTitle, 'موفق با تلاش دوم');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('synthesizeSpeechWithOpenAi calls /audio/speech with gpt-4o-mini-tts, falls back to tts-1 with classic voice mapping, and requires OpenAI key', async () => {
+  await assert.rejects(
+    () =>
+      synthesizeSpeechWithOpenAi({
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: undefined,
+        text: 'سلام دنیا',
+      }),
+    /کلید API برای سرویس OpenAI تنظیم نشده است/
+  );
+
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const fakeWav = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00', 'binary');
+
+  globalThis.fetch = (async (url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    calls.push({ url: String(url), body });
+    if (body.model === 'gpt-4o-mini-tts') {
+      return new Response(
+        JSON.stringify({ error: { message: 'The model gpt-4o-mini-tts does not exist' } }),
+        { status: 404, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(fakeWav, { status: 200, headers: { 'content-type': 'audio/wav' } });
+  }) as typeof fetch;
+
+  try {
+    const res = await synthesizeSpeechWithOpenAi({
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-openai-123',
+      text: 'سلام به دنیای معماری نرم‌افزار',
+      voice: 'coral',
+      style: 'Warm Persian narrator',
+    });
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, 'https://api.openai.com/v1/audio/speech');
+    assert.equal(calls[0].body.model, 'gpt-4o-mini-tts');
+    assert.equal(calls[0].body.voice, 'coral');
+    assert.equal(calls[0].body.instructions, 'Warm Persian narrator');
+
+    assert.equal(calls[1].body.model, 'tts-1');
+    assert.equal(calls[1].body.voice, 'nova'); // coral -> nova for legacy tts-1
+    assert.equal(calls[1].body.instructions, undefined);
+
+    assert.equal(res.modelUsed, 'tts-1');
+    assert.equal(res.voiceUsed, 'nova');
+    assert.equal(res.mimeType, 'audio/wav');
+    assert.ok(res.audioBuffer.length > 0);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, Play, Pause, RotateCcw, Download, Loader2 } from 'lucide-react';
 import type { LoadedProjectBundle, ProjectAnalysisResponse, VoiceOption } from '../types/graphify';
+import type { AiProviderConfig } from '../utils/aiProviderSettings';
+import { getVoiceChoicesForProvider, resolveVoiceForProvider } from '../utils/voiceOptions';
 
 interface OverviewStoryPlayerProps {
   bundle: LoadedProjectBundle;
   analysis: ProjectAnalysisResponse;
   voice: VoiceOption;
+  providerConfig: AiProviderConfig;
   geminiApiKey?: string;
   onChangeVoice: (voice: VoiceOption) => void;
   onGoToFeatures: () => void;
@@ -15,12 +18,14 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
   bundle,
   analysis,
   voice,
+  providerConfig,
   geminiApiKey,
   onChangeVoice,
   onGoToFeatures,
 }) => {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [generatedVoice, setGeneratedVoice] = useState<VoiceOption | null>(null);
+  const [generatedAudioKey, setGeneratedAudioKey] = useState<string | null>(null);
+  const [audioMimeType, setAudioMimeType] = useState<string>('audio/wav');
   const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -78,8 +83,19 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
     }
   };
 
+  const activeVoice = resolveVoiceForProvider(voice, providerConfig.provider);
+  const voiceChoices = getVoiceChoicesForProvider(providerConfig.provider);
+  const providerLabel =
+    providerConfig.provider === 'openai'
+      ? 'OpenAI'
+      : providerConfig.provider === 'anthropic'
+        ? 'Anthropic'
+        : 'Gemini';
+  const currentAudioKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${activeVoice}:${analysis.overviewStoryScript.length}:${analysis.overviewStoryScript.slice(0, 48)}`;
+  const hasMatchingAudio = Boolean(audioUrl && generatedAudioKey === currentAudioKey);
+
   const generateAndPlayAudio = async () => {
-    if (audioUrl && generatedVoice === voice && audioRef.current) {
+    if (hasMatchingAudio && audioRef.current) {
       if (isPlaying) {
         audioRef.current.pause();
       } else {
@@ -101,15 +117,16 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
         signal: controller.signal,
         body: JSON.stringify({
           text: analysis.overviewStoryScript,
-          voice,
-          geminiApiKey,
+          voice: activeVoice,
+          providerConfig,
+          geminiApiKey: providerConfig.provider === 'gemini' ? geminiApiKey : undefined,
           style: 'Warm, clear Persian technical documentary narrator explaining a software product',
         }),
       });
       const data = await res.json();
       if (!isMountedRef.current || controller.signal.aborted) return;
       if (!res.ok) {
-        throw new Error(data.error || 'خطا در تولید فایل صوتی داستان');
+        throw new Error(data.error || `خطا در تولید فایل صوتی داستان با ${providerLabel}`);
       }
 
       const binary = atob(data.audioBase64);
@@ -117,12 +134,14 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
       for (let i = 0; i < binary.length; i++) {
         bytes[i] = binary.charCodeAt(i);
       }
-      const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
+      const nextMimeType = typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : 'audio/wav';
+      const blob = new Blob([bytes], { type: nextMimeType });
       const nextUrl = URL.createObjectURL(blob);
 
       if (audioUrl) URL.revokeObjectURL(audioUrl);
       setAudioUrl(nextUrl);
-      setGeneratedVoice(voice);
+      setAudioMimeType(nextMimeType);
+      setGeneratedAudioKey(currentAudioKey);
 
       if (autoplayTimeoutRef.current) {
         clearTimeout(autoplayTimeoutRef.current);
@@ -209,7 +228,7 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
               {isGeneratingAudio ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>در حال ساخت صدای داستان...</span>
+                  <span>در حال ساخت صدای داستان با {providerLabel}...</span>
                 </>
               ) : isPlaying ? (
                 <>
@@ -219,7 +238,7 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
               ) : (
                 <>
                   <Play className="w-4 h-4" />
-                  <span>{audioUrl && generatedVoice === voice ? 'ادامه پخش داستان صوتی' : 'شنیدن داستان صوتی پروژه'}</span>
+                  <span>{hasMatchingAudio ? 'ادامه پخش داستان صوتی' : 'شنیدن داستان صوتی پروژه'}</span>
                 </>
               )}
             </button>
@@ -241,15 +260,15 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
             <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
               <span>گوینده:</span>
               <select
-                value={voice}
+                value={activeVoice}
                 onChange={(e) => onChangeVoice(e.target.value as VoiceOption)}
                 className="border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-medium"
               >
-                <option value="Kore">Kore (روان و متعادل)</option>
-                <option value="Zephyr">Zephyr (گرم و داستانی)</option>
-                <option value="Puck">Puck (پرانرژی و شفاف)</option>
-                <option value="Charon">Charon (عمیق و مستند)</option>
-                <option value="Fenrir">Fenrir (جدی و فنی)</option>
+                {voiceChoices.map((choice) => (
+                  <option key={choice.id} value={choice.id}>
+                    {choice.label}
+                  </option>
+                ))}
               </select>
             </label>
 
@@ -273,11 +292,11 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
             {audioUrl && (
               <a
                 href={audioUrl}
-                download={`${bundle.projectFolderName}-story.wav`}
+                download={`${bundle.projectFolderName}-story.${audioMimeType.includes('mpeg') ? 'mp3' : 'wav'}`}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>دانلود WAV</span>
+                <span>{audioMimeType.includes('mpeg') ? 'دانلود MP3' : 'دانلود WAV'}</span>
               </a>
             )}
           </div>

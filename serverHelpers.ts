@@ -1,3 +1,4 @@
+import zlib from "node:zlib";
 import { hasIgnoredDirSegment, shouldIgnorePath } from "./src/utils/pathFilter.ts";
 
 export type AiStreamPhase = "connecting" | "thinking" | "generating";
@@ -248,7 +249,17 @@ export function isIgnoredPath(filePath: unknown): boolean {
 
 function containsIgnoredTextSegment(text: unknown): boolean {
   if (typeof text !== "string" || !text) return false;
-  return hasIgnoredDirSegment(text) || /(?:^|[\s`"'(])node_modules(?:[\\/]|$)/.test(text);
+  return hasIgnoredDirSegment(text) || /(?:^|[\s`"'(])node_modules(?:[\\/]|$)/i.test(text);
+}
+
+/**
+ * Formats line-numbered source files with plain section headers instead of
+ * JSON.stringify, avoiding double-escaped newlines/quotes (~20-30% fewer tokens).
+ */
+export function formatSourceFilesForPrompt(sourceFiles: Record<string, string>): string {
+  return Object.entries(sourceFiles)
+    .map(([filePath, content]) => `=== FILE: ${filePath} ===\n${content}`)
+    .join("\n\n");
 }
 
 export function sanitizeDigestForAI<T extends Record<string, unknown>>(digest: T): T {
@@ -578,7 +589,13 @@ export function validateAndNormalizeProviderBaseUrl(
 
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   if (provider === "openai") {
-    return cleanPath === "" ? `${parsed.origin}/v1` : `${parsed.origin}${cleanPath}`;
+    const strippedEndpointPath = cleanPath.replace(
+      /\/(?:chat\/completions|responses|audio\/speech|models)$/i,
+      ""
+    );
+    return strippedEndpointPath === ""
+      ? `${parsed.origin}/v1`
+      : `${parsed.origin}${strippedEndpointPath}`;
   }
 
   // Anthropic endpoints always reside under /v1
@@ -649,12 +666,24 @@ export function parseProviderModelsResponse(
   }
 
   if (provider === "openai") {
+    const isNonTextChatModel = (id: string) =>
+      /(?:^|\/)(?:text-embedding|embedding-|tts-|whisper-|dall-e|gpt-image|omni-moderation|text-moderation|moderation-|babbage-|davinci-|ada-|curie-|sora-|audio-|realtime-)/i.test(
+        id
+      ) ||
+      /(?:^|[-_/])(?:tts|transcribe|realtime|audio|moderation|embed|embedding|whisper|dall-e|image|speech|search-preview)(?:[-_/]|$)/i.test(
+        id
+      );
+
+    const chatModels = results.filter((m) => !isNonTextChatModel(m.id));
+    const finalList = chatModels.length > 0 ? chatModels : results;
+
     const priorityRank = (id: string) => {
-      if (/^(gpt-4|gpt-5|o1|o3|o4|chatgpt)/i.test(id)) return 0;
-      if (/^(gpt-|claude-|deepseek-|gemini-)/i.test(id)) return 1;
-      return 2;
+      if (/^(?:gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o1|o3|o4|chatgpt)/i.test(id)) return 0;
+      if (/^(?:gpt-4|gpt-3\.5)/i.test(id)) return 1;
+      if (/^(?:gpt-|claude-|deepseek-|gemini-)/i.test(id)) return 2;
+      return 3;
     };
-    return results.sort(
+    return finalList.sort(
       (a, b) => priorityRank(a.id) - priorityRank(b.id) || a.id.localeCompare(b.id)
     );
   }
@@ -1078,6 +1107,15 @@ export function normalizeFeatureWalkthroughResult(
     return 1;
   };
 
+  const toFiniteNumber = (val: unknown): number | null => {
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (typeof val === "string" && val.trim() !== "") {
+      const parsed = Number(val.trim());
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  };
+
   const rawSteps = Array.isArray(rawObj.steps) ? rawObj.steps : [];
   const parsedSteps = rawSteps
     .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
@@ -1086,10 +1124,8 @@ export function normalizeFeatureWalkthroughResult(
         s.phase === "entry" || s.phase === "completion" || s.phase === "execution"
           ? s.phase
           : "execution";
-      const rawOrder =
-        typeof s.stepIndex === "number" && Number.isFinite(s.stepIndex)
-          ? s.stepIndex
-          : originalIdx + 1;
+      const parsedOrder = toFiniteNumber(s.stepIndex);
+      const rawOrder = parsedOrder !== null ? parsedOrder : originalIdx + 1;
 
       const rawNodeId = typeof s.nodeId === "string" ? s.nodeId.trim() : "";
       const nodeId =
@@ -1097,18 +1133,22 @@ export function normalizeFeatureWalkthroughResult(
           ? rawNodeId
           : firstFallbackNodeId;
 
+      const parsedStepStart = toFiniteNumber(s.startLine);
       const rawExps = Array.isArray(s.lineExplanations) ? s.lineExplanations : [];
       const seenLineNumbers = new Set<number>();
       const lineExplanations = rawExps
         .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
-        .map((e, expIdx) => ({
-          lineNumber:
-            typeof e.lineNumber === "number" && Number.isFinite(e.lineNumber)
-              ? Math.max(1, Math.round(e.lineNumber))
-              : (typeof s.startLine === "number" ? Math.max(1, Math.round(s.startLine)) : 1) + expIdx,
-          codeLine: typeof e.codeLine === "string" ? e.codeLine : "",
-          explanation: typeof e.explanation === "string" ? e.explanation.trim() : "",
-        }))
+        .map((e, expIdx) => {
+          const parsedLine = toFiniteNumber(e.lineNumber);
+          return {
+            lineNumber:
+              parsedLine !== null
+                ? Math.max(1, Math.round(parsedLine))
+                : (parsedStepStart !== null ? Math.max(1, Math.round(parsedStepStart)) : 1) + expIdx,
+            codeLine: typeof e.codeLine === "string" ? e.codeLine : "",
+            explanation: typeof e.explanation === "string" ? e.explanation.trim() : "",
+          };
+        })
         .filter((e) => e.explanation.length > 0)
         .filter((e) => {
           if (seenLineNumbers.has(e.lineNumber)) return false;
@@ -1118,13 +1158,14 @@ export function normalizeFeatureWalkthroughResult(
         .sort((a, b) => a.lineNumber - b.lineNumber);
 
       const startLine =
-        typeof s.startLine === "number" && Number.isFinite(s.startLine)
-          ? Math.max(1, Math.round(s.startLine))
+        parsedStepStart !== null
+          ? Math.max(1, Math.round(parsedStepStart))
           : lineExplanations[0]?.lineNumber ?? 1;
       const highestExplanationLine = lineExplanations[lineExplanations.length - 1]?.lineNumber ?? 1;
+      const parsedStepEnd = toFiniteNumber(s.endLine);
       const rawEndLine =
-        typeof s.endLine === "number" && Number.isFinite(s.endLine)
-          ? Math.max(1, Math.round(s.endLine))
+        parsedStepEnd !== null
+          ? Math.max(1, Math.round(parsedStepEnd))
           : lineExplanations[lineExplanations.length - 1]?.lineNumber ?? 1;
       const endLine = Math.max(rawEndLine, startLine, highestExplanationLine);
 
@@ -1351,3 +1392,50 @@ export function parseAnthropicSseDataLine(dataStr: string): ParsedSseDelta {
   return {};
 }
 
+export function inflateGzipBufferSafe(
+  compressed: Buffer,
+  maxBytes = 25 * 1024 * 1024
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const gunzip = zlib.createGunzip();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      gunzip.destroy();
+      reject(err);
+    };
+
+    gunzip.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        const err = new Error("حجم داده فشرده‌شده پس از باز شدن بیش از حد مجاز (۲۵ مگابایت) است.") as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 413;
+        fail(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    gunzip.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, totalBytes));
+    });
+
+    gunzip.on("error", () => {
+      const err = new Error("بسته فشرده gzip ارسال‌شده نامعتبر است.") as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 400;
+      fail(err);
+    });
+
+    gunzip.end(compressed);
+  });
+}
