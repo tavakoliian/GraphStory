@@ -2,9 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { LoadedProjectBundle, ProjectAnalysisResponse, VoiceOption } from './types/graphify';
 import { buildProjectDigestForAI } from './utils/graphifyParser';
 import {
-  loadProjectFromDataTransfer,
-  loadProjectFromFileList,
-  type FolderReadProgress,
+  buildBundleFromStagedProject,
+  stageProjectFromDataTransfer,
+  stageProjectFromFileList,
+  type StagedProjectFolder,
 } from './utils/projectFolderReader';
 import {
   createInitialProviderDrafts,
@@ -52,6 +53,8 @@ export default function App() {
   const [reasoningLevel, setReasoningLevel] = useState<ReasoningLevel>('medium');
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState>(INITIAL_UPLOAD_PROGRESS);
   const [aiProgress, setAiProgress] = useState<AiAnalysisProgressState>(INITIAL_AI_PROGRESS);
+  const [stagedProject, setStagedProject] = useState<StagedProjectFolder | null>(null);
+  const [excludedPaths, setExcludedPaths] = useState<Set<string>>(() => new Set());
   const [voice, setVoice] = useState<VoiceOption>('Kore');
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -73,12 +76,40 @@ export default function App() {
     setTheme((prev) => toggleThemeMode(prev));
   };
 
-  const runFolderPipeline = async (
-    loader: (onReadProgress: (p: FolderReadProgress) => void) => Promise<LoadedProjectBundle>
-  ) => {
-    if (pipelineRunningRef.current) return;
+  const stageFolderFromPicker = (files: FileList) => {
+    setErrorMessage(null);
+    setActiveTab('opener');
+    try {
+      const staged = stageProjectFromFileList(files);
+      setStagedProject(staged);
+      setExcludedPaths(new Set(staged.defaultExcludedPaths));
+    } catch (err) {
+      setStagedProject(null);
+      setExcludedPaths(new Set());
+      setErrorMessage(err instanceof Error ? err.message : 'خطا در بررسی ساختار پوشه پروژه');
+    }
+  };
+
+  const stageFolderFromDrop = async (dataTransfer: DataTransfer) => {
+    setErrorMessage(null);
+    setActiveTab('opener');
+    try {
+      const staged = await stageProjectFromDataTransfer(dataTransfer);
+      setStagedProject(staged);
+      setExcludedPaths(new Set(staged.defaultExcludedPaths));
+    } catch (err) {
+      setStagedProject(null);
+      setExcludedPaths(new Set());
+      setErrorMessage(err instanceof Error ? err.message : 'خطا در بررسی ساختار پوشه پروژه');
+    }
+  };
+
+  const handleStartStagedAnalysis = async () => {
+    if (!stagedProject || pipelineRunningRef.current) return;
     pipelineRunningRef.current = true;
 
+    const currentStaged = stagedProject;
+    const currentExcluded = new Set(excludedPaths);
     const selectedLevel = reasoningLevel;
     let pipelineFailed = false;
     setIsLoading(true);
@@ -112,16 +143,20 @@ export default function App() {
     });
 
     try {
-      const loaded = await loader((readInfo) => {
-        latestState = {
-          ...latestState,
-          stage: 'reading',
-          percent: computeReadingProgress(readInfo.processedFiles, readInfo.totalFiles),
-          processedFiles: readInfo.processedFiles,
-          totalFiles: readInfo.totalFiles,
-        };
-        setUploadProgress(latestState);
-      });
+      const loaded = await buildBundleFromStagedProject(
+        currentStaged,
+        currentExcluded,
+        (readInfo) => {
+          latestState = {
+            ...latestState,
+            stage: 'reading',
+            percent: computeReadingProgress(readInfo.processedFiles, readInfo.totalFiles),
+            processedFiles: readInfo.processedFiles,
+            totalFiles: readInfo.totalFiles,
+          };
+          setUploadProgress(latestState);
+        }
+      );
 
       const { dlSpeed, upSpeed } = await networkProbePromise;
       if (dlSpeed > 0 && latestState.downloadSpeedBps === 0) {
@@ -156,6 +191,8 @@ export default function App() {
 
       setBundle(loaded);
       setAnalysis(data);
+      setStagedProject(null);
+      setExcludedPaths(new Set());
       setActiveTab('overview');
     } catch (err) {
       pipelineFailed = true;
@@ -169,15 +206,22 @@ export default function App() {
     }
   };
 
-  const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleCancelStagedProject = () => {
+    if (pipelineRunningRef.current) return;
+    setStagedProject(null);
+    setExcludedPaths(new Set());
+    setErrorMessage(null);
+  };
+
+  const handleFolderInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    await runFolderPipeline((onProgress) => loadProjectFromFileList(files, onProgress));
+    stageFolderFromPicker(files);
     e.target.value = '';
   };
 
   const handleFolderDrop = async (dataTransfer: DataTransfer) => {
-    await runFolderPipeline((onProgress) => loadProjectFromDataTransfer(dataTransfer, onProgress));
+    await stageFolderFromDrop(dataTransfer);
   };
 
   const triggerFolderPicker = () => {
@@ -215,9 +259,14 @@ export default function App() {
           reasoningLevel={reasoningLevel}
           uploadProgress={uploadProgress}
           aiProgress={aiProgress}
+          stagedProject={stagedProject}
+          excludedPaths={excludedPaths}
           onChangeReasoningLevel={setReasoningLevel}
           onTriggerFolderPicker={triggerFolderPicker}
           onFolderDrop={handleFolderDrop}
+          onChangeExcludedPaths={setExcludedPaths}
+          onStartStagedAnalysis={handleStartStagedAnalysis}
+          onCancelStagedProject={handleCancelStagedProject}
         />
       ) : activeTab === 'overview' ? (
         <OverviewStoryPlayer

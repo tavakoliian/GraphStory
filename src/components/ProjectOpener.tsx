@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   FolderOpen,
   AlertCircle,
@@ -10,6 +10,10 @@ import {
   CheckCircle2,
   Loader2,
   Circle,
+  Terminal,
+  Copy,
+  Check,
+  X,
 } from 'lucide-react';
 import {
   REASONING_PLAN_LIST,
@@ -25,6 +29,26 @@ import {
   type AiAnalysisProgressState,
   type UploadProgressState,
 } from '../utils/uploadProgress';
+import type { StagedProjectFolder } from '../utils/projectFolderReader';
+import { ProjectFileTreeSelector } from './ProjectFileTreeSelector';
+
+const GRAFIFILE_INSTALL_GUIDE = `# 1) Install Graphify — note the package name is graphifyy (with two "y"s)
+uv tool install graphifyy
+
+# 2) Navigate into your project directory
+cd your-project
+
+# 3) Extract a code-only graph locally (no AI, zero tokens)
+graphify extract . --code-only
+
+# 4) Build the visual graph (graph.html) and report (GRAPH_REPORT.md) without LLM labeling
+graphify cluster-only . --no-label
+
+# 5) Optional: Integrate with Claude Code (adds CLAUDE.md rule + pre-Glob/Grep hook)
+graphify claude install
+
+# 6) Optional: Auto-update the graph after every commit and branch switch
+graphify hook install`;
 
 interface ProjectOpenerProps {
   isLoading: boolean;
@@ -32,9 +56,14 @@ interface ProjectOpenerProps {
   reasoningLevel: ReasoningLevel;
   uploadProgress: UploadProgressState;
   aiProgress: AiAnalysisProgressState;
+  stagedProject: StagedProjectFolder | null;
+  excludedPaths: Set<string>;
   onChangeReasoningLevel: (level: ReasoningLevel) => void;
   onTriggerFolderPicker: () => void;
   onFolderDrop: (dataTransfer: DataTransfer) => void;
+  onChangeExcludedPaths: (next: Set<string>) => void;
+  onStartStagedAnalysis: () => void;
+  onCancelStagedProject: () => void;
 }
 
 const PLAN_ICONS: Record<ReasoningLevel, React.ReactNode> = {
@@ -49,11 +78,37 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
   reasoningLevel,
   uploadProgress,
   aiProgress,
+  stagedProject,
+  excludedPaths,
   onChangeReasoningLevel,
   onTriggerFolderPicker,
   onFolderDrop,
+  onChangeExcludedPaths,
+  onStartStagedAnalysis,
+  onCancelStagedProject,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
+  const [isGuideOpen, setIsGuideOpen] = useState(false);
+  const [copiedGuide, setCopiedGuide] = useState(false);
+
+  useEffect(() => {
+    if (!isGuideOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsGuideOpen(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isGuideOpen]);
+
+  const handleCopyGuide = async () => {
+    try {
+      await navigator.clipboard.writeText(GRAFIFILE_INSTALL_GUIDE);
+      setCopiedGuide(true);
+      window.setTimeout(() => setCopiedGuide(false), 1800);
+    } catch {
+      // Clipboard API may be blocked in restricted contexts
+    }
+  };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -125,31 +180,46 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
         {/* Mandatory Graphify folder instruction banner */}
         <section
           aria-label="راهنمای محل قرارگیری فایل‌های Graphify"
-          className="bg-amber-50/75 dark:bg-amber-950/30 border border-amber-200/90 dark:border-amber-800/60 rounded-xl px-4 py-3.5 flex items-start gap-3"
+          className="bg-amber-50/75 dark:bg-amber-950/30 border border-amber-200/90 dark:border-amber-800/60 rounded-xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
         >
-          <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
-            <AlertCircle className="w-4 h-4" />
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+              <AlertCircle className="w-4 h-4" />
+            </div>
+            <div className="space-y-0.5 text-sm leading-relaxed text-amber-950 dark:text-amber-100">
+              <p className="font-semibold text-[13px]">
+                نکته ضروری پیش از باز کردن پوشه پروژه:
+              </p>
+              <p className="text-xs sm:text-[13px]">
+                فایل‌های{' '}
+                <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded text-amber-950 dark:text-amber-100">
+                  graph.html
+                </code>{' '}
+                و{' '}
+                <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded text-amber-950 dark:text-amber-100">
+                  GRAPH_REPORT.md
+                </code>{' '}
+                باید داخل پوشه{' '}
+                <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded font-semibold text-amber-950 dark:text-amber-100">
+                  graphify-out
+                </code>{' '}
+                در ریشه پروژه قرار داشته باشند.
+              </p>
+            </div>
           </div>
-          <div className="space-y-0.5 text-sm leading-relaxed text-amber-950 dark:text-amber-100">
-            <p className="font-semibold text-[13px]">
-              نکته ضروری پیش از باز کردن پوشه پروژه:
-            </p>
-            <p className="text-xs sm:text-[13px]">
-              فایل‌های{' '}
-              <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded text-amber-950 dark:text-amber-100">
-                graph.html
-              </code>{' '}
-              و{' '}
-              <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded text-amber-950 dark:text-amber-100">
-                GRAPH_REPORT.md
-              </code>{' '}
-              باید داخل پوشه{' '}
-              <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded font-semibold text-amber-950 dark:text-amber-100">
-                graphify-out
-              </code>{' '}
-              در ریشه پروژه قرار داشته باشند.
-            </p>
-          </div>
+
+          <button
+            type="button"
+            data-testid="open-grafifile-guide-button"
+            onClick={() => {
+              setCopiedGuide(false);
+              setIsGuideOpen(true);
+            }}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/90 dark:bg-slate-900/80 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 text-amber-950 dark:text-amber-100 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+          >
+            <Terminal className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
+            <span>راهنمای نصب GrafiFile</span>
+          </button>
         </section>
 
         {/* 3 Reasoning Level Plans */}
@@ -524,7 +594,101 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
             )}
           </div>
         </div>
+
+        {/* Hierarchical File Tree Exclusion Selector (shown right under upload box before sending to model) */}
+        {stagedProject && !isLoading && (
+          <ProjectFileTreeSelector
+            staged={stagedProject}
+            excludedPaths={excludedPaths}
+            planTitle={activePlan.title}
+            isLoading={isLoading}
+            onChangeExcludedPaths={onChangeExcludedPaths}
+            onStartAnalysis={onStartStagedAnalysis}
+            onCancel={onCancelStagedProject}
+          />
+        )}
       </div>
+
+      {/* GrafiFile Install Guide Modal */}
+      {isGuideOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setIsGuideOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="grafifile-guide-title"
+            data-testid="grafifile-guide-modal"
+            className="w-full max-w-3xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                  <Terminal className="w-4 h-4" />
+                </div>
+                <h2 id="grafifile-guide-title" className="text-sm sm:text-base font-bold truncate">
+                  راهنمای نصب GrafiFile
+                </h2>
+              </div>
+              <button
+                type="button"
+                data-testid="grafifile-guide-close-icon"
+                onClick={() => setIsGuideOpen(false)}
+                aria-label="بستن راهنمای نصب"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  دستورات زیر را در ترمینال داخل پوشه پروژه خود اجرا کنید:
+                </p>
+                <button
+                  type="button"
+                  onClick={handleCopyGuide}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer transition-colors"
+                >
+                  {copiedGuide ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>کپی شد</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>کپی دستورات</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <pre
+                dir="ltr"
+                className="text-left font-mono text-xs leading-6 rounded-xl bg-slate-950 text-slate-100 border border-slate-800 p-4 overflow-x-auto select-all whitespace-pre"
+              >
+                <code>{GRAFIFILE_INSTALL_GUIDE}</code>
+              </pre>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end bg-slate-50/70 dark:bg-slate-900/70">
+              <button
+                type="button"
+                data-testid="grafifile-guide-close-button"
+                onClick={() => setIsGuideOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 };
