@@ -1138,9 +1138,15 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     if (useInteractions) {
       // Give flagship Gemini 4 reasoning models realistic headroom for deep Persian JSON outputs
       const gemini4Budget =
-        level === "high" ? 150_000 : level === "medium" ? 120_000 : 90_000;
+        level === "high" ? 300_000 : level === "medium" ? 240_000 : 120_000;
+      const hasExplicitTimeout =
+        typeof streamTimeouts?.fallbackTimeoutMs === "number" &&
+        Number.isFinite(streamTimeouts.fallbackTimeoutMs) &&
+        streamTimeouts.fallbackTimeoutMs > 0;
       const primaryTimeoutMs = /^gemini-4/i.test(execConfig.model)
-        ? Math.min(requestTimeoutMs, gemini4Budget)
+        ? hasExplicitTimeout
+          ? Math.min(requestTimeoutMs, gemini4Budget)
+          : gemini4Budget
         : requestTimeoutMs;
 
       try {
@@ -1489,9 +1495,7 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
     onThoughtHint,
     onTextChunk,
     onStatusHint,
-    streamTimeouts: {
-      fallbackTimeoutMs: streamTimeouts?.fallbackTimeoutMs ?? 180_000,
-    },
+    streamTimeouts,
   });
 }
 

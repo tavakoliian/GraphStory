@@ -345,7 +345,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         let consecutivePollErrors = 0;
         const pollStartedAt = performance.now();
 
-        while (!cancelled && performance.now() - pollStartedAt < 6 * 60 * 1_000) {
+        while (!cancelled && performance.now() - pollStartedAt < 8 * 60 * 1_000) {
           try {
             const pollRes = await fetch(
               `/api/feature-jobs/${encodeURIComponent(activeJobId!)}`,

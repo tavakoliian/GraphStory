@@ -615,7 +615,7 @@ app.post("/api/analyze-jobs", (req, res) => {
               onStatusHint: (hint) => {
                 if (!isJobAborted()) updateJobProgress(undefined, hint);
               },
-              streamTimeouts: { fallbackTimeoutMs: 120_000 },
+              streamTimeouts: { fallbackTimeoutMs: retryMode ? 120_000 : 180_000 },
             });
             const repairedMap = repairAndParseJsonObject(mapRaw);
             return normalizeMapChunkSummary(repairedMap, chunkObj.index, plan.maxMapCandidates);

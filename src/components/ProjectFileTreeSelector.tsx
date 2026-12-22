@@ -325,15 +325,7 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
   const treeContainerRef = useRef<HTMLDivElement | null>(null);
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => {
-    const initial = new Set<string>();
-    for (const root of staged.fileTree) {
-      if (root.kind === 'folder' && !root.isIgnoredByDefault && root.children.length <= 25) {
-        initial.add(root.path);
-      }
-    }
-    return initial;
-  });
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -344,15 +336,9 @@ export const ProjectFileTreeSelector: React.FC<ProjectFileTreeSelectorProps> = (
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  // Reset expanded dirs whenever a new folder is staged
+  // Reset expanded dirs whenever a new folder is staged (keep all folders collapsed by default)
   useEffect(() => {
-    const initial = new Set<string>();
-    for (const root of staged.fileTree) {
-      if (root.kind === 'folder' && !root.isIgnoredByDefault && root.children.length <= 25) {
-        initial.add(root.path);
-      }
-    }
-    setExpandedDirs(initial);
+    setExpandedDirs(new Set());
     setSearchQuery('');
     setDebouncedQuery('');
     setScrollTop(0);

@@ -42,13 +42,7 @@ cd your-project
 graphify extract . --code-only
 
 # 4) Build the visual graph (graph.html) and report (GRAPH_REPORT.md) without LLM labeling
-graphify cluster-only . --no-label
-
-# 5) Optional: Integrate with Claude Code (adds CLAUDE.md rule + pre-Glob/Grep hook)
-graphify claude install
-
-# 6) Optional: Auto-update the graph after every commit and branch switch
-graphify hook install`;
+graphify cluster-only . --no-label`;
 
 interface ProjectOpenerProps {
   isLoading: boolean;
@@ -685,7 +679,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
 
               <pre
                 dir="ltr"
-                className="text-left font-mono text-xs leading-6 rounded-xl bg-slate-950 text-slate-100 border border-slate-800 p-4 overflow-x-auto select-all whitespace-pre"
+                className="text-left font-mono text-xs leading-6 rounded-xl bg-slate-950 text-slate-100 border border-slate-800 p-4 overflow-x-auto select-text whitespace-pre cursor-text"
               >
                 <code>{GRAPHIFY_INSTALL_GUIDE}</code>
               </pre>

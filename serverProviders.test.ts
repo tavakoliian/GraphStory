@@ -411,9 +411,9 @@ test('Gemini 4 non-streaming interactions omit thinking_summaries, pass AbortSig
   } as unknown as GoogleGenAI;
 
   for (const [level, expectedMs] of [
-    ['low', 90_000],
-    ['medium', 120_000],
-    ['high', 150_000],
+    ['low', 120_000],
+    ['medium', 240_000],
+    ['high', 300_000],
   ] as const) {
     captured.length = 0;
     await streamProjectAnalysisAcrossProviders({
@@ -444,6 +444,47 @@ test('Gemini 4 non-streaming interactions omit thinking_summaries, pass AbortSig
     assert.ok(captured[0].options?.signal instanceof AbortSignal);
     assert.equal((captured[0].options?.signal as AbortSignal).aborted, false);
   }
+
+  // Explicit fallbackTimeoutMs (e.g. map-reduce chunk cap) still clamps Gemini 4
+  captured.length = 0;
+  await streamProjectAnalysisAcrossProviders({
+    execConfig: {
+      provider: 'gemini',
+      apiKey: 'AIzaTest',
+      baseUrl: '',
+      model: 'gemini-4-helium',
+      usedServerFallbackKey: true,
+    },
+    defaultAiClient: mockGeminiAi,
+    prompt: 'test',
+    systemInstruction: 'test',
+    level: 'high',
+    schema: { type: 'object' },
+    isAborted: () => false,
+    onStartThinking: () => {},
+    onThoughtHint: () => {},
+    onTextChunk: () => {},
+    streamTimeouts: { fallbackTimeoutMs: 180_000 },
+  });
+  assert.equal(captured[0].options?.timeout_ms, 180_000);
+
+  // Walkthrough helper forwards full Gemini 4 budget instead of clamping to 180s
+  captured.length = 0;
+  await generateFeatureWalkthroughAcrossProviders({
+    execConfig: {
+      provider: 'gemini',
+      apiKey: 'AIzaTest',
+      baseUrl: '',
+      model: 'gemini-4-helium',
+      usedServerFallbackKey: true,
+    },
+    defaultAiClient: mockGeminiAi,
+    prompt: 'test feature',
+    systemInstruction: 'test',
+    level: 'high',
+    schema: { type: 'object' },
+  });
+  assert.equal(captured[0].options?.timeout_ms, 300_000);
 });
 
 test('Gemini 4 timeout aborts the underlying signal and emits distinct timeout failover hint', async () => {

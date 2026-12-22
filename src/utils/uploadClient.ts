@@ -75,7 +75,7 @@ interface JobStatusPayload {
 }
 
 const POLL_INTERVAL_MS = 1_000;
-const MAX_POLL_DURATION_MS = 8 * 60 * 1_000; // 8 minutes safely across multi-chunk monorepos
+const MAX_POLL_DURATION_MS = 12 * 60 * 1_000; // 12 minutes safely across multi-chunk monorepos and Gemini 4 reasoning budgets
 const MAX_CONSECUTIVE_POLL_ERRORS = 6;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
