@@ -84,6 +84,8 @@ export interface ProjectFeature {
   involvedNodeIds: string[];
   involvedFiles: string[];
   outcomeSummary: string;
+  domain?: string;
+  source?: 'initial' | 'discovered';
 }
 
 export interface OverviewChapter {
@@ -102,11 +104,38 @@ export interface ProjectAnalysisResponse {
 
 export type WalkthroughPhase = 'entry' | 'execution' | 'completion';
 
+export type LineExplanationRole =
+  | 'guard'
+  | 'validation'
+  | 'transform'
+  | 'call'
+  | 'state'
+  | 'io'
+  | 'error'
+  | 'return';
+
+export interface GlossaryItem {
+  term: string;
+  meaning: string;
+}
+
 export interface LineExplanation {
   lineNumber: number;
   codeLine: string;
   explanation: string;
+  why?: string;
+  role?: LineExplanationRole;
 }
+
+export type FlowEdgeKind = 'sequential' | 'branch' | 'error' | 'parallel' | 'return';
+export type FlowLayerKind =
+  | 'ui'
+  | 'api'
+  | 'validation'
+  | 'logic'
+  | 'db'
+  | 'cache'
+  | 'external';
 
 export interface WalkthroughStep {
   stepIndex: number;
@@ -115,6 +144,13 @@ export interface WalkthroughStep {
   nodeId: string;
   fromNodeId?: string;
   edgeLabel?: string;
+  edgeKind?: FlowEdgeKind;
+  layerKind?: FlowLayerKind;
+  ioHint?: string;
+  whyItExists?: string;
+  ifRemovedOrFails?: string;
+  concreteExample?: string;
+  glossary?: GlossaryItem[];
   filePath: string;
   symbolName: string;
   startLine: number;
@@ -127,6 +163,8 @@ export interface WalkthroughStep {
 export interface FeatureWalkthrough {
   featureId: string;
   featureTitle: string;
+  featureGoal?: string;
+  analogy?: string;
   entryPointSummary: string;
   completionSummary: string;
   fullAudioScript: string;

@@ -9,6 +9,9 @@ import {
   Circle,
   FolderCheck,
   RotateCcw,
+  Sparkles,
+  Lightbulb,
+  Target,
 } from 'lucide-react';
 import type {
   FeatureWalkthrough,
@@ -17,7 +20,9 @@ import type {
   ProjectFeature,
   VoiceOption,
 } from '../types/graphify';
-import { extractFeatureSubgraph } from '../utils/graphifyParser';
+import { buildProjectDigestForAI, extractFeatureSubgraph } from '../utils/graphifyParser';
+import { extractDomainKey } from '../utils/featureDiscovery';
+import { assessWalkthroughPedagogy } from '../utils/explanationQuality';
 import { collectFeatureSourceContextAsync } from '../utils/projectFolderReader';
 import {
   buildWalkthroughCacheKey,
@@ -58,6 +63,7 @@ interface FeatureWalkthroughStudioProps {
   isDark: boolean;
   onChangeVoice: (voice: VoiceOption) => void;
   onOpenOverviewStory: () => void;
+  onAppendFeatures?: (incoming: ProjectFeature[]) => number;
 }
 
 export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> = ({
@@ -70,6 +76,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   isDark,
   onChangeVoice,
   onOpenOverviewStory,
+  onAppendFeatures,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -89,6 +96,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [audioError, setAudioError] = useState<string | null>(null);
+  const [isDiscoveringMore, setIsDiscoveringMore] = useState(false);
+  const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlCacheRef = useRef<Record<string, string>>({});
@@ -96,13 +105,35 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   const narrationAbortRef = useRef<AbortController | null>(null);
   const autoAdvanceRef = useRef(autoAdvance);
   autoAdvanceRef.current = autoAdvance;
-  const prevProjectRef = useRef<{ bundle: LoadedProjectBundle; analysis: ProjectAnalysisResponse }>({
+  const prevProjectRef = useRef<{ bundle: LoadedProjectBundle; projectKey: string }>({
     bundle,
-    analysis,
+    projectKey: `${analysis.projectTitle}:${analysis.overviewStoryScript.slice(0, 64)}`,
   });
   const walkthroughCacheRef = useRef(walkthroughCache);
   walkthroughCacheRef.current = walkthroughCache;
   const bypassCacheFeatureRef = useRef<string | null>(null);
+
+  const coverageSummary = useMemo(() => {
+    const totalDomains = new Set<string>();
+    for (const node of bundle.graph.nodes) {
+      if (node.source_file) {
+        totalDomains.add(extractDomainKey(node.source_file));
+      }
+    }
+    const coveredDomains = new Set<string>();
+    for (const f of analysis.features) {
+      if (f.domain) {
+        coveredDomains.add(f.domain);
+      } else if (f.entryFile) {
+        coveredDomains.add(extractDomainKey(f.entryFile));
+      }
+    }
+    return {
+      featureCount: analysis.features.length,
+      coveredDomains: coveredDomains.size,
+      totalDomains: Math.max(coveredDomains.size, totalDomains.size),
+    };
+  }, [bundle.graph.nodes, analysis.features]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -149,15 +180,17 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     };
   }, []);
 
-  // Reset walkthrough playback ONLY when switching to a different project bundle/analysis
+  // Reset walkthrough playback ONLY when switching to a genuinely different project
+  // (appending newly discovered features must never wipe cache or stop active walkthroughs)
   useEffect(() => {
+    const nextProjectKey = `${analysis.projectTitle}:${analysis.overviewStoryScript.slice(0, 64)}`;
     if (
       prevProjectRef.current.bundle === bundle &&
-      prevProjectRef.current.analysis === analysis
+      prevProjectRef.current.projectKey === nextProjectKey
     ) {
       return;
     }
-    prevProjectRef.current = { bundle, analysis };
+    prevProjectRef.current = { bundle, projectKey: nextProjectKey };
     playSessionRef.current += 1;
     narrationAbortRef.current?.abort();
     narrationAbortRef.current = null;
@@ -177,14 +210,16 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     setSearchQuery('');
     setSelectedCategory('all');
     setAudioError(null);
+    setDiscoverNotice(null);
   }, [bundle, analysis]);
 
   // Fetch feature deep-dive once per unselected/uncached feature (with AbortController cleanup)
   useEffect(() => {
     if (!activeFeature) return;
     const cacheKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${providerConfig.model}:${activeFeature.id}`;
+    const wantsBypassMemoryCache = bypassCacheFeatureRef.current === activeFeature.id;
     const cached = walkthroughCacheRef.current[cacheKey];
-    if (cached) {
+    if (cached && !wantsBypassMemoryCache) {
       const firstLine =
         cached.steps[0]?.lineExplanations[0]?.lineNumber ?? cached.steps[0]?.startLine ?? null;
       setFeatureError(null);
@@ -576,6 +611,56 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     setSelectedFeatureId(featureId);
   };
 
+  const handleDiscoverMoreFeatures = async () => {
+    if (isDiscoveringMore || !onAppendFeatures) return;
+    setIsDiscoveringMore(true);
+    setDiscoverNotice(null);
+    try {
+      const digest = buildProjectDigestForAI(
+        bundle.graph,
+        bundle.indexedFilePaths ?? Array.from(bundle.sourceFiles.keys()),
+        reasoningLevel === 'low' ? 'medium' : 'high'
+      );
+      const payloadString = JSON.stringify({
+        digest,
+        existingFeatures: analysis.features.map((f) => ({
+          title: f.title,
+          entryFile: f.entryFile,
+          involvedFiles: f.involvedFiles,
+        })),
+        reasoningLevel,
+        providerConfig,
+      });
+      const encoded = await maybeCompressJsonPayload(payloadString);
+      const res = await fetch('/api/discover-more-features', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(encoded.compressed ? { 'Content-Encoding': 'gzip' } : {}),
+        },
+        body: encoded.body as BodyInit,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        features?: ProjectFeature[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'خطا در جستجوی قابلیت‌های بیشتر');
+      }
+      const incoming = Array.isArray(data.features) ? data.features : [];
+      const addedCount = onAppendFeatures(incoming);
+      if (addedCount > 0) {
+        setDiscoverNotice(`${addedCount} قابلیت جدید کشف و به فهرست اضافه شد.`);
+      } else {
+        setDiscoverNotice('قابلیت متمایز جدیدی در بخش‌های باقی‌مانده پیدا نشد.');
+      }
+    } catch (err) {
+      setDiscoverNotice(err instanceof Error ? err.message : 'خطا در کشف قابلیت‌های بیشتر');
+    } finally {
+      setIsDiscoveringMore(false);
+    }
+  };
+
   return (
     <div className="min-h-[calc(100vh-4rem)] flex flex-col lg:flex-row bg-slate-50 dark:bg-slate-950">
       {/* Sidebar: Feature List */}
@@ -596,15 +681,20 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             </div>
           </div>
 
-          <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-            <span>{bundle.graph.nodes.length} گره</span>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            <span>{coverageSummary.featureCount} قابلیت</span>
             <span aria-hidden="true">·</span>
-            <span>{bundle.graph.edges.length} یال</span>
+            <span>{bundle.graph.nodes.length} گره</span>
             <span aria-hidden="true">·</span>
             <span>
               {bundle.hasSourceCode ? `${bundle.totalIndexedFiles} فایل کد` : 'پیش‌نمایش گراف'}
             </span>
           </div>
+          {coverageSummary.totalDomains > 1 && (
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              پوشش ماژول‌ها: {coverageSummary.coveredDomains} از {coverageSummary.totalDomains} دامنه
+            </div>
+          )}
 
           <button
             type="button"
@@ -674,7 +764,14 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                     <span className="font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
                       {String(index + 1).padStart(2, '0')}
                     </span>
-                    <span className="truncate">{feature.category}</span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {feature.source === 'discovered' && (
+                        <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
+                          جدید
+                        </span>
+                      )}
+                      <span className="truncate">{feature.category}</span>
+                    </div>
                   </div>
                   <div
                     className={`text-sm font-semibold mb-1 ${
@@ -686,11 +783,45 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                   <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
                     {feature.summary}
                   </p>
+                  {(feature.domain || feature.entryFile) && (
+                    <div
+                      dir="ltr"
+                      className="mt-1.5 text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate text-left"
+                    >
+                      {feature.entryFile || feature.domain}
+                    </div>
+                  )}
                 </button>
               );
             })
           )}
         </div>
+
+        {/* Discover More Features Footer */}
+        {onAppendFeatures && (
+          <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 bg-slate-50/60 dark:bg-slate-900">
+            <button
+              type="button"
+              onClick={handleDiscoverMoreFeatures}
+              disabled={isDiscoveringMore}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/50 dark:hover:bg-sky-900/60 text-sky-800 dark:text-sky-300 text-xs font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {isDiscoveringMore ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isDiscoveringMore ? 'در حال جستجوی قابلیت‌های بیشتر...' : 'کشف قابلیت‌های بیشتر'}
+              </span>
+            </button>
+            {discoverNotice && (
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed text-center">
+                {discoverNotice}
+              </p>
+            )}
+          </div>
+        )}
       </aside>
 
       {/* Main Dual Stage */}
@@ -948,9 +1079,9 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             {/* Feature Entry -> Outcome Header Bar */}
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
               <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
                       <span>{activeFeature.category}</span>
                       <span aria-hidden="true">·</span>
                       <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
@@ -961,19 +1092,73 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                       {activeWalkthrough.featureTitle}
                     </h1>
                   </div>
+
+                  {(() => {
+                    const assessment = assessWalkthroughPedagogy(activeWalkthrough);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          bypassCacheFeatureRef.current = activeFeature.id;
+                          setReloadNonce((n) => n + 1);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium shrink-0 transition-colors cursor-pointer ${
+                          assessment.needsDeeperRefresh
+                            ? 'border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{assessment.needsDeeperRefresh ? 'بازتحلیل عمیق‌تر' : 'بازتولید تحلیل'}</span>
+                      </button>
+                    );
+                  })()}
                 </div>
 
-                {/* Stepper Buttons */}
+                {/* Beginner-first Feature Goal & Everyday Analogy */}
+                {(activeWalkthrough.featureGoal || activeWalkthrough.analogy) && (
+                  <div
+                    data-testid="feature-pedagogy-banner"
+                    className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs"
+                  >
+                    {activeWalkthrough.featureGoal && (
+                      <div className="flex items-start gap-2 rounded-lg border border-sky-200/80 dark:border-sky-800/60 bg-sky-50/60 dark:bg-sky-950/35 px-3 py-2 text-slate-700 dark:text-slate-200 leading-relaxed">
+                        <Target className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+                        <div>
+                          <span className="font-semibold text-sky-900 dark:text-sky-200">
+                            این قابلیت چه نیازی را حل می‌کند: 
+                          </span>
+                          <span>{activeWalkthrough.featureGoal}</span>
+                        </div>
+                      </div>
+                    )}
+                    {activeWalkthrough.analogy && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/55 dark:bg-amber-950/25 px-3 py-2 text-slate-700 dark:text-slate-200 leading-relaxed">
+                        <Lightbulb className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <span className="font-semibold text-amber-900 dark:text-amber-200">
+                            تشبیه ساده: 
+                          </span>
+                          <span>{activeWalkthrough.analogy}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Stepper Buttons with beginner-friendly Persian step titles */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {activeWalkthrough.steps.map((s, idx) => {
                     const isCurrent = idx === activeStepIndex;
                     const isDone = idx < activeStepIndex;
+                    const stepLabel = s.title?.trim() || s.symbolName;
                     return (
                       <button
                         key={idx}
                         type="button"
+                        title={s.symbolName}
                         onClick={() => handleSelectStep(idx)}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border ${
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 max-w-[220px] truncate transition-colors cursor-pointer border ${
                           isCurrent
                             ? 'bg-sky-600 dark:bg-sky-500 border-sky-600 dark:border-sky-500 text-white dark:text-slate-950'
                             : isDone
@@ -982,7 +1167,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                         }`}
                       >
                         <span className="font-mono tabular-nums ml-1">{idx + 1}.</span>
-                        {s.symbolName}
+                        {stepLabel}
                       </button>
                     );
                   })}

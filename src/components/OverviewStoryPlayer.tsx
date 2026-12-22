@@ -3,6 +3,7 @@ import { Volume2, Play, Pause, RotateCcw, Download, Loader2 } from 'lucide-react
 import type { LoadedProjectBundle, ProjectAnalysisResponse, VoiceOption } from '../types/graphify';
 import type { AiProviderConfig } from '../utils/aiProviderSettings';
 import { getVoiceChoicesForProvider, resolveVoiceForProvider } from '../utils/voiceOptions';
+import { ArchitectureLayerMap } from './ArchitectureLayerMap';
 
 interface OverviewStoryPlayerProps {
   bundle: LoadedProjectBundle;
@@ -363,6 +364,9 @@ export const OverviewStoryPlayer: React.FC<OverviewStoryPlayerProps> = ({
           </p>
         </div>
       </section>
+
+      {/* Big-Picture Architecture Layer Map */}
+      <ArchitectureLayerMap graph={bundle.graph} />
 
       {/* Narrative Chapters */}
       <section className="space-y-4">

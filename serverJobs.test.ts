@@ -212,3 +212,61 @@ test('compacting node IDs before enforcing char budget keeps large digests eligi
   assert.equal(shouldUseMapReduceForDigest(bounded, 'high'), true);
 });
 
+test('splitDigestIntoChunks keeps community clusters and their feature seeds together with intra-chunk edges first', () => {
+  const digest: DigestLike = {
+    projectName: 'clustered-monorepo',
+    rankedFiles: [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        file: `src/auth/file_${i}.ts`,
+        community: 1,
+        domain: 'auth',
+        symbols: [{ id: `a${i}`, label: `auth_${i}`, degree: 5 }],
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        file: `src/billing/file_${i}.ts`,
+        community: 2,
+        domain: 'billing',
+        symbols: [{ id: `b${i}`, label: `bill_${i}`, degree: 5 }],
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        file: `src/reports/file_${i}.ts`,
+        community: 3,
+        domain: 'reports',
+        symbols: [{ id: `r${i}`, label: `rep_${i}`, degree: 5 }],
+      })),
+    ],
+    keyEdges: [
+      { from: 'a0', to: 'b0', label: 'imports' }, // cross-chunk
+      { from: 'a0', to: 'a1', label: 'calls' }, // intra-chunk
+    ],
+    featureSeeds: [
+      {
+        id: 's1',
+        kind: 'api',
+        domain: 'auth',
+        entryNodeId: 'a0',
+        entryFile: 'src/auth/file_0.ts',
+        label: 'auth_0',
+      },
+      {
+        id: 's2',
+        kind: 'webhook',
+        domain: 'billing',
+        entryNodeId: 'b0',
+        entryFile: 'src/billing/file_0.ts',
+        label: 'bill_0',
+      },
+    ],
+  };
+
+  const chunks = splitDigestIntoChunks(digest, { maxFilesPerChunk: 12, maxChunks: 3 });
+  assert.equal(chunks.length, 3);
+  const authChunk = chunks.find((c) => c.rankedFiles.some((f) => f.file === 'src/auth/file_0.ts'));
+  assert.ok(authChunk);
+  assert.equal(authChunk.rankedFiles.every((f) => f.community === 1), true);
+  assert.equal(authChunk.featureSeeds.length, 1);
+  assert.equal(authChunk.featureSeeds[0].entryFile, 'src/auth/file_0.ts');
+  // Intra-chunk edge must come BEFORE cross-chunk edge
+  assert.equal(authChunk.keyEdges[0].to, 'a1');
+});
+

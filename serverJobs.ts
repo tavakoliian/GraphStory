@@ -31,8 +31,17 @@ export interface AnalysisJobRecord<
 export interface DigestChunk {
   index: number;
   total: number;
+  domains: string[];
   rankedFiles: DigestRankedFileEntry[];
   keyEdges: Array<{ from: string; to: string; label: string }>;
+  featureSeeds: Array<{
+    id: string;
+    kind: string;
+    domain: string;
+    entryNodeId: string;
+    entryFile: string;
+    label: string;
+  }>;
 }
 
 export interface MapChunkSummary {
@@ -46,6 +55,7 @@ export interface MapChunkSummary {
     entryFile: string;
     involvedNodeIds: string[];
     involvedFiles: string[];
+    domain?: string;
   }>;
 }
 
@@ -161,9 +171,19 @@ export function shouldUseMapReduceForDigest(
   return rankedCount >= 60 && serializedSize >= 20_000;
 }
 
+function getClusterKeyForFile(entry: DigestRankedFileEntry): string {
+  if (typeof entry.community === "number") return `c:${entry.community}`;
+  if (entry.domain && entry.domain !== "root") return `d:${entry.domain}`;
+  const norm = String(entry.file || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length <= 1) return "d:root";
+  return `d:${parts.slice(0, Math.min(2, parts.length - 1)).join("/")}`;
+}
+
 /**
- * Splits a compacted digest's ranked files into balanced architectural chunks
- * with induced key edges, bounded by both file count and char budget.
+ * Splits a compacted digest's ranked files into balanced cluster-aware chunks
+ * (grouped by Graphify community or domain folder) so multi-file features stay
+ * together inside the same Map chunk.
  */
 export function splitDigestIntoChunks(
   digest: DigestLike,
@@ -173,30 +193,91 @@ export function splitDigestIntoChunks(
   if (files.length === 0) return [];
 
   const maxFilesPerChunk = Math.max(12, options?.maxFilesPerChunk ?? 24);
-  const maxChunks = Math.max(2, options?.maxChunks ?? 4);
+  const maxChunks = Math.max(2, options?.maxChunks ?? 6);
   const targetChunks = Math.min(maxChunks, Math.max(2, Math.ceil(files.length / maxFilesPerChunk)));
-  const chunkSize = Math.ceil(files.length / targetChunks);
   const allEdges = Array.isArray(digest.keyEdges) ? digest.keyEdges : [];
+  const allSeeds = Array.isArray(digest.featureSeeds) ? digest.featureSeeds : [];
+
+  // Group files by community/domain cluster so related files land in the same chunk
+  const clusterMap = new Map<string, DigestRankedFileEntry[]>();
+  for (const f of files) {
+    const key = getClusterKeyForFile(f);
+    const list = clusterMap.get(key) ?? [];
+    list.push(f);
+    clusterMap.set(key, list);
+  }
+
+  // Sort clusters largest-first for balanced greedy bin packing
+  const sortedClusters = Array.from(clusterMap.values()).sort((a, b) => b.length - a.length);
+  const buckets: DigestRankedFileEntry[][] = Array.from({ length: targetChunks }, () => []);
+
+  for (const cluster of sortedClusters) {
+    if (cluster.length <= Math.ceil(files.length / targetChunks) + 4) {
+      // Assign whole cluster to the currently smallest bucket
+      let minIdx = 0;
+      for (let i = 1; i < buckets.length; i++) {
+        if (buckets[i].length < buckets[minIdx].length) minIdx = i;
+      }
+      buckets[minIdx].push(...cluster);
+    } else {
+      // Very large single cluster: spread its files across smallest buckets cleanly
+      for (const file of cluster) {
+        let minIdx = 0;
+        for (let i = 1; i < buckets.length; i++) {
+          if (buckets[i].length < buckets[minIdx].length) minIdx = i;
+        }
+        buckets[minIdx].push(file);
+      }
+    }
+  }
 
   const chunks: DigestChunk[] = [];
-  for (let i = 0; i < files.length; i += chunkSize) {
-    const slice = files.slice(i, i + chunkSize);
+  for (const slice of buckets) {
     if (slice.length === 0) continue;
     const nodeIds = new Set<string>();
+    const fileSet = new Set<string>();
+    const domainSet = new Set<string>();
+
     for (const f of slice) {
+      fileSet.add(f.file);
+      if (f.domain && f.domain !== "root") domainSet.add(f.domain);
       for (const s of f.symbols ?? []) {
         if (s?.id) nodeIds.add(s.id);
       }
     }
-    const chunkEdges = allEdges
-      .filter((e) => nodeIds.has(e.from) || nodeIds.has(e.to))
-      .slice(0, 60);
+
+    // Prioritize intra-chunk edges first, then cross-chunk boundary edges
+    const intraEdges: Array<{ from: string; to: string; label: string }> = [];
+    const crossEdges: Array<{ from: string; to: string; label: string }> = [];
+    for (const e of allEdges) {
+      const hasFrom = nodeIds.has(e.from);
+      const hasTo = nodeIds.has(e.to);
+      if (hasFrom && hasTo) {
+        intraEdges.push(e);
+      } else if (hasFrom || hasTo) {
+        crossEdges.push(e);
+      }
+    }
+    const chunkEdges = [...intraEdges, ...crossEdges].slice(0, 80);
+
+    const chunkSeeds = allSeeds
+      .filter((seed) => fileSet.has(seed.entryFile) || (seed.entryNodeId && nodeIds.has(seed.entryNodeId)))
+      .map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        domain: s.domain,
+        entryNodeId: s.entryNodeId,
+        entryFile: s.entryFile,
+        label: s.label,
+      }));
 
     chunks.push({
       index: chunks.length,
       total: 0,
+      domains: Array.from(domainSet).slice(0, 8),
       rankedFiles: slice,
       keyEdges: chunkEdges,
+      featureSeeds: chunkSeeds,
     });
   }
 
@@ -208,22 +289,30 @@ export function splitDigestIntoChunks(
 
 export function buildMapChunkPrompt(
   projectName: string,
-  chunk: DigestChunk
+  chunk: DigestChunk,
+  maxCandidates = 6
 ): string {
   const fileLines = chunk.rankedFiles.map((f) => {
     const syms = (f.symbols ?? []).map((s) => `${s.id}:${s.label}(${s.degree ?? 1})`).join(", ");
-    return `${f.file} => ${syms}`;
+    const meta = f.entryKind ? ` [${f.entryKind}]` : "";
+    return `${f.file}${meta} => ${syms}`;
   });
   const edgeLines = chunk.keyEdges.map((e) => `${e.from} -[${e.label}]-> ${e.to}`);
+  const seedLines = (chunk.featureSeeds ?? []).map((s) => {
+    const idPart = s.entryNodeId ? `${s.entryNodeId}@` : "";
+    return `- [${s.kind}/${s.domain}] ${idPart}${s.entryFile} (${s.label})`;
+  });
 
   return [
     `تحلیل بخش ${chunk.index + 1} از ${chunk.total} برای پروژه «${projectName || "نامشخص"}».`,
-    "نقش تو خلاصه‌سازی دقیق این زیرمجموعه از فایل‌های پروژه برای مرحله ترکیب نهایی است.",
+    chunk.domains.length > 0 ? `دامنه‌های اصلی این بخش: ${chunk.domains.join(", ")}` : "",
+    "نقش تو استخراج تمام قابلیت‌های واقعی و متمایز این زیرمجموعه از فایل‌های پروژه است تا هیچ ماژول کوچکی در مرحله ترکیب نهایی گم نشود.",
     "فقط JSON معتبر مطابق schema برگردان:",
     "- moduleSummary: ۱ تا ۲ جمله فارسی درباره مسئولیت اصلی این بخش و ارتباط آن با سایر لایه‌ها",
-    "- candidateFeatures: فهرست ۲ تا ۴ قابلیت واقعی مهم در همین بخش با idهای کوتاه گره (مثل n1, n2) و مسیر فایل واقعی.",
+    `- candidateFeatures: فهرست ۲ تا ${maxCandidates} قابلیت واقعی مهم و متمایز در همین بخش با idهای کوتاه گره (مثل n1, n2) و مسیر فایل واقعی. هرگز دو قابلیت متفاوت را در یک عنوان مبهم ادغام نکن.`,
+    seedLines.length > 0 ? `\nFEATURE_SEEDS (نقاط ورود واقعی شناسایی‌شده در همین بخش):\n${seedLines.join("\n")}` : "",
     "",
-    "RANKED_FILES (id:symbol(deg)):",
+    "RANKED_FILES (file [kind] => id:symbol(deg)):",
     fileLines.join("\n"),
     edgeLines.length > 0 ? `\nKEY_EDGES:\n${edgeLines.join("\n")}` : "",
   ]
@@ -252,10 +341,13 @@ export function buildReducePromptFromChunks(params: {
     communities: params.compactedDigest.communities,
     surprisingConnections: params.compactedDigest.surprisingConnections,
     rankedFiles: Array.isArray(params.compactedDigest.rankedFiles)
-      ? params.compactedDigest.rankedFiles.slice(0, 28)
+      ? params.compactedDigest.rankedFiles.slice(0, 60)
       : [],
     keyEdges: Array.isArray(params.compactedDigest.keyEdges)
-      ? params.compactedDigest.keyEdges.slice(0, 45)
+      ? params.compactedDigest.keyEdges.slice(0, 100)
+      : [],
+    featureSeeds: Array.isArray(params.compactedDigest.featureSeeds)
+      ? params.compactedDigest.featureSeeds.slice(0, 28)
       : [],
     sampleIndexedPaths: [],
   };
@@ -264,18 +356,24 @@ export function buildReducePromptFromChunks(params: {
     const featLines = cs.candidateFeatures
       .map(
         (f) =>
-          `  * ${f.title} [${f.category}] | entry=${f.entryNodeId}@${f.entryFile} | files=${f.involvedFiles.slice(0, 4).join(",")} | nodes=${f.involvedNodeIds.slice(0, 5).join(",")} | ${f.summary}`
+          `  * ${f.title} [${f.category}] | entry=${f.entryNodeId}@${f.entryFile} | files=${f.involvedFiles.slice(0, 5).join(",")} | nodes=${f.involvedNodeIds.slice(0, 6).join(",")} | ${f.summary}`
       )
       .join("\n");
     return `CHUNK ${cs.chunkIndex + 1}: ${cs.moduleSummary}\n${featLines}`;
   });
+
+  const totalCandidates = params.chunkSummaries.reduce(
+    (sum, cs) => sum + cs.candidateFeatures.length,
+    0
+  );
 
   return [
     "شما یک معمار ارشد نرم‌افزار و قصه‌گوی فنی هستید که نتایج تحلیل بخش‌بندی‌شده یک پروژه بزرگ را به یک گزارش منسجم فارسی تبدیل می‌کنید.",
     `راهنمای پلن انتخاب‌شده (${params.planTitle} - ${params.planLevelLabel}): ${params.planSystemHint}`,
     `۱. یک داستان کلی و روان (overviewStoryScript) مخصوص تبدیل به صدا بنویسید (بدون مارک‌داون/بکتیک، حدود ${params.storyWordRange}).`,
     `۲. فصل‌های داستان را در ${params.chaptersRange} دسته‌بندی کنید (overviewChapters).`,
-    `۳. با ترکیب و حذف موارد تکراری از بخش‌های پایین، ${params.featuresRange} واقعی و کلیدی استخراج کنید (features).`,
+    `۳. با ترکیب و حذف صرفاً موارد واقعاً تکراری از بین ${totalCandidates} کاندیدای پایین، ${params.featuresRange} استخراج کنید (features).`,
+    "   - از هر بخش (CHUNK) حداقل یک قابلیت واقعی متمایز را حفظ کن تا هیچ ماژول فرعی (مثل تنظیمات، اعلان، گزارش، cron یا ادمین) حذف نشود.",
     "   - entryNodeId و involvedNodeIds باید از idهای کوتاه واقعی (مثل n1, n2) موجود در بخش‌ها یا RANKED_FILES باشند.",
     "   - entryFile و involvedFiles باید مسیر فایل واقعی پروژه باشند.",
     params.hasSourceCode

@@ -475,6 +475,136 @@ test('normalizeFeatureWalkthroughResult sorts steps into entry -> execution -> c
   );
 });
 
+test('normalizeFeatureWalkthroughResult preserves branching fromNodeId and whitelists edgeKind, layerKind, and ioHint', () => {
+  const normalized = normalizeFeatureWalkthroughResult(
+    {
+      featureId: 'checkout',
+      featureTitle: 'ثبت سفارش',
+      steps: [
+        {
+          stepIndex: 1,
+          phase: 'entry',
+          title: 'دریافت سفارش',
+          nodeId: 'n1',
+          layerKind: 'api',
+          ioHint: 'درخواست ← داده سفارش',
+        },
+        {
+          stepIndex: 2,
+          phase: 'execution',
+          title: 'بررسی موجودی',
+          nodeId: 'n2',
+          fromNodeId: 'n1',
+          edgeKind: 'branch',
+          layerKind: 'validation',
+          edgeLabel: 'در صورت موجود بودن',
+        },
+        {
+          stepIndex: 3,
+          phase: 'execution',
+          title: 'مسیر خطا',
+          nodeId: 'n3',
+          fromNodeId: 'n1', // genuine fork back to n1
+          edgeKind: 'error',
+          layerKind: 'bogus_layer',
+          edgeLabel: 'در صورت نبود موجودی',
+          ioHint: 'خطا ← پاسخ ۴۰۹',
+        },
+        {
+          stepIndex: 4,
+          phase: 'completion',
+          title: 'پاسخ نهایی',
+          nodeId: 'n4',
+          fromNodeId: 'n4', // self-loop must fall back to previous step n3
+          edgeKind: 'invalid_kind',
+        },
+      ],
+    },
+    [{ id: 'n1' }, { id: 'n2' }, { id: 'n3' }, { id: 'n4' }]
+  );
+
+  const steps = normalized.steps as Array<{
+    nodeId: string;
+    fromNodeId?: string;
+    edgeKind?: string;
+    layerKind?: string;
+    ioHint?: string;
+  }>;
+
+  assert.equal(steps[0].layerKind, 'api');
+  assert.equal(steps[0].ioHint, 'درخواست ← داده سفارش');
+  assert.equal(steps[1].fromNodeId, 'n1');
+  assert.equal(steps[1].edgeKind, 'branch');
+  assert.equal(steps[2].fromNodeId, 'n1'); // preserved real fork!
+  assert.equal(steps[2].edgeKind, 'error');
+  assert.equal(steps[2].layerKind, undefined); // invalid layer stripped
+  assert.equal(steps[3].fromNodeId, 'n3'); // self-loop prevented
+  assert.equal(steps[3].edgeKind, undefined); // invalid edgeKind stripped
+});
+
+test('normalizeFeatureWalkthroughResult preserves Phase 3 pedagogical fields, deduplicates glossary, and filters invalid roles', () => {
+  const normalized = normalizeFeatureWalkthroughResult(
+    {
+      featureId: 'payment',
+      featureTitle: 'پرداخت سفارش',
+      featureGoal: 'کاربر بتواند مبلغ سبد خرید را به‌صورت امن پرداخت کند.',
+      analogy: 'مثل صندوق‌دار فروشگاه که قبل از چاپ رسید، موجودی کارت را چک می‌کند.',
+      steps: [
+        {
+          stepIndex: 1,
+          phase: 'entry',
+          title: 'اعتبارسنجی مبلغ سفارش',
+          nodeId: 'n1',
+          whyItExists: 'تا از ارسال مبلغ منفی یا دستکاری‌شده از مرورگر جلوگیری شود.',
+          ifRemovedOrFails: 'کاربر می‌تواند با مبلغ صفر سفارش ثبت کند.',
+          concreteExample: 'سبد خرید ۲ کالا ← جمع ۵۰۰ هزار تومان ← تأیید مبلغ',
+          glossary: [
+            { term: 'Validation', meaning: 'بررسی درست بودن ورودی پیش از اجرای منطق اصلی.' },
+            { term: 'validation', meaning: 'تکراری که باید حذف شود.' },
+            { term: '   ', meaning: 'خالی و نامعتبر' },
+          ],
+          lineExplanations: [
+            {
+              lineNumber: 10,
+              codeLine: 'if (amount <= 0) throw new Error();',
+              explanation: 'مبلغ صفر یا منفی را متوقف می‌کند.',
+              why: 'برای جلوگیری از ثبت تراکنش نامعتبر و خسارت مالی.',
+              role: 'guard',
+            },
+            {
+              lineNumber: 11,
+              codeLine: 'const total = calc(items);',
+              explanation: 'جمع واقعی اقلام را از دیتابیس حساب می‌کند.',
+              role: 'invalid_role',
+            },
+          ],
+        },
+      ],
+    },
+    [{ id: 'n1' }]
+  );
+
+  assert.equal(normalized.featureGoal, 'کاربر بتواند مبلغ سبد خرید را به‌صورت امن پرداخت کند.');
+  assert.equal(normalized.analogy, 'مثل صندوق‌دار فروشگاه که قبل از چاپ رسید، موجودی کارت را چک می‌کند.');
+
+  const steps = normalized.steps as Array<{
+    whyItExists?: string;
+    ifRemovedOrFails?: string;
+    concreteExample?: string;
+    glossary?: Array<{ term: string; meaning: string }>;
+    lineExplanations: Array<{ lineNumber: number; why?: string; role?: string }>;
+  }>;
+
+  assert.equal(steps[0].whyItExists, 'تا از ارسال مبلغ منفی یا دستکاری‌شده از مرورگر جلوگیری شود.');
+  assert.equal(steps[0].ifRemovedOrFails, 'کاربر می‌تواند با مبلغ صفر سفارش ثبت کند.');
+  assert.equal(steps[0].concreteExample, 'سبد خرید ۲ کالا ← جمع ۵۰۰ هزار تومان ← تأیید مبلغ');
+  assert.equal(steps[0].glossary?.length, 1);
+  assert.equal(steps[0].glossary?.[0].term, 'Validation');
+  assert.equal(steps[0].lineExplanations[0].role, 'guard');
+  assert.equal(steps[0].lineExplanations[0].why, 'برای جلوگیری از ثبت تراکنش نامعتبر و خسارت مالی.');
+  assert.equal(steps[0].lineExplanations[1].role, undefined);
+});
+
 test('extractStreamedFeatureProgress tracks provider, speed, thinkingCount, percent, and discovered step titles', () => {
   const connecting = extractStreamedFeatureProgress({
     partialJson: '',

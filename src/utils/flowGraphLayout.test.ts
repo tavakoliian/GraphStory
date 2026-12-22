@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { FeatureWalkthrough, WalkthroughStep } from '../types/graphify';
-import { computeWalkthroughFlowLayout, makeStepConnectorPath, type PositionedFlowNode } from './flowGraphLayout';
+import {
+  computeFitTransform,
+  computeFocusPanForNode,
+  computeWalkthroughFlowLayout,
+  estimateEdgeLabelWidth,
+  inferStepLayerKind,
+  makeStepConnectorPath,
+  translateEdgeLabelToPersian,
+  type PositionedFlowNode,
+} from './flowGraphLayout';
 
 function makeStep(idx: number, nodeId = `node-${idx}`): WalkthroughStep {
   return {
@@ -129,7 +138,9 @@ test('makeStepConnectorPath routes horizontal and vertical card-border connector
   const a: PositionedFlowNode = {
     renderId: 'step-0',
     originalNodeId: 'n0',
+    title: 'گام اول',
     label: 'A',
+    layerKind: 'logic',
     x: 400,
     y: 100,
     width: 192,
@@ -144,6 +155,7 @@ test('makeStepConnectorPath routes horizontal and vertical card-border connector
     ...a,
     renderId: 'step-1',
     originalNodeId: 'n1',
+    title: 'گام دوم',
     x: 136,
     col: 0,
     stepIndex: 1,
@@ -164,4 +176,159 @@ test('makeStepConnectorPath routes horizontal and vertical card-border connector
   const vert = makeStepConnectorPath(b, c);
   assert.match(vert.d, /^M 136 \d+ L 136 \d+$/);
   assert.equal(vert.labelX, 136);
+});
+
+test('computeWalkthroughFlowLayout switches to branching DAG for explicit forks and error paths with zero overlap', () => {
+  const steps: WalkthroughStep[] = [
+    { ...makeStep(0, 'entry'), phase: 'entry', title: 'دریافت درخواست', layerKind: 'api' },
+    {
+      ...makeStep(1, 'validate'),
+      fromNodeId: 'entry',
+      phase: 'execution',
+      title: 'بررسی ورودی',
+      layerKind: 'validation',
+      edgeLabel: 'اعتبارسنجی فرم',
+      edgeKind: 'sequential',
+    },
+    {
+      ...makeStep(2, 'save-db'),
+      fromNodeId: 'validate',
+      phase: 'execution',
+      title: 'ذخیره سفارش',
+      layerKind: 'db',
+      edgeLabel: 'در صورت معتبر بودن',
+      edgeKind: 'branch',
+    },
+    {
+      ...makeStep(3, 'handle-err'),
+      fromNodeId: 'validate',
+      phase: 'execution',
+      title: 'بازگشت خطای اعتبارسنجی',
+      layerKind: 'api',
+      edgeLabel: 'در صورت نامعتبر بودن',
+      edgeKind: 'error',
+    },
+    {
+      ...makeStep(4, 'done'),
+      fromNodeId: 'save-db',
+      phase: 'completion',
+      title: 'ارسال پاسخ موفق',
+      layerKind: 'api',
+      edgeLabel: 'بازگشت نتیجه نهایی',
+      edgeKind: 'return',
+    },
+  ];
+
+  const layout = computeWalkthroughFlowLayout(
+    {
+      featureId: 'order',
+      featureTitle: 'ثبت سفارش',
+      entryPointSummary: 'شروع',
+      completionSummary: 'پایان',
+      fullAudioScript: 'داستان',
+      steps,
+      subgraphNodes: steps.map((s) => ({ id: s.nodeId, label: s.symbolName, community: 0 })),
+      subgraphEdges: [],
+    },
+    { showContextNodes: false }
+  );
+
+  assert.equal(layout.hasBranching, true);
+  assert.equal(layout.totalRows, 4);
+
+  const saveNode = layout.nodes.find((n) => n.originalNodeId === 'save-db')!;
+  const errNode = layout.nodes.find((n) => n.originalNodeId === 'handle-err')!;
+  assert.equal(saveNode.row, errNode.row);
+  assert.equal(saveNode.y, errNode.y);
+  assert.ok(saveNode.x > errNode.x); // RTL: first sibling on the right
+
+  const errorEdge = layout.spineEdges.find((e) => e.toRenderId === errNode.renderId)!;
+  assert.equal(errorEdge.edgeKind, 'error');
+  assert.equal(errorEdge.fromRenderId, 'step-1');
+  assert.equal(errorEdge.label, 'در صورت نامعتبر بودن');
+
+  for (let i = 0; i < layout.nodes.length; i++) {
+    for (let j = i + 1; j < layout.nodes.length; j++) {
+      assert.equal(boxesOverlap(layout.nodes[i], layout.nodes[j]), false);
+    }
+  }
+});
+
+test('translateEdgeLabelToPersian never leaks raw English calls and preserves Persian text', () => {
+  assert.equal(translateEdgeLabelToPersian('calls', 'db', 'sequential'), 'خواندن / ذخیره داده');
+  assert.equal(translateEdgeLabelToPersian('calls', 'validation', 'sequential'), 'بررسی و اعتبارسنجی');
+  assert.equal(translateEdgeLabelToPersian('calls', 'logic', 'error'), 'مسیر خطا / جایگزین');
+  assert.equal(translateEdgeLabelToPersian('calls', 'logic', 'parallel'), 'اجرای موازی');
+  assert.equal(translateEdgeLabelToPersian('imports_from', 'logic', 'sequential'), 'استفاده از ماژول');
+  assert.equal(translateEdgeLabelToPersian('ذخیره کاربر در دیتابیس', 'db', 'sequential'), 'ذخیره کاربر در دیتابیس');
+});
+
+test('inferStepLayerKind detects layer from explicit metadata or path/symbol hints', () => {
+  assert.equal(inferStepLayerKind({ layerKind: 'cache', filePath: 'src/app.tsx' }), 'cache');
+  assert.equal(inferStepLayerKind({ filePath: 'src/components/LoginModal.tsx' }), 'ui');
+  assert.equal(inferStepLayerKind({ filePath: 'src/db/userRepository.ts' }), 'db');
+  assert.equal(inferStepLayerKind({ filePath: 'src/middleware/authGuard.ts' }), 'validation');
+  assert.equal(inferStepLayerKind({ filePath: 'src/services/stripeClient.ts' }), 'external');
+  assert.equal(inferStepLayerKind({ filePath: 'src/routes/orders.ts' }), 'api');
+  assert.equal(inferStepLayerKind({ filePath: 'src/utils/calcTotal.ts' }), 'logic');
+});
+
+test('computeWalkthroughFlowLayout skips middle-row context nodes when totalRows >= 3 and attaches Persian reasons', () => {
+  const steps = Array.from({ length: 9 }, (_, i) => makeStep(i, `n-${i}`));
+  const layout = computeWalkthroughFlowLayout(
+    {
+      featureId: 'big',
+      featureTitle: 'جریان بزرگ',
+      entryPointSummary: 'شروع',
+      completionSummary: 'پایان',
+      fullAudioScript: 'داستان',
+      steps,
+      subgraphNodes: [
+        ...steps.map((s) => ({ id: s.nodeId, label: s.symbolName, community: 0 })),
+        { id: 'ctx-mid', label: 'midHelper', community: 0, degree: 50 },
+        { id: 'ctx-top', label: 'topHelper', community: 0, degree: 5 },
+      ],
+      subgraphEdges: [
+        { from: 'ctx-mid', to: 'n-5', label: 'calls' }, // row 1 (middle row of 3)
+        { from: 'ctx-top', to: 'n-0', label: 'calls' }, // row 0 (outer row)
+      ],
+    },
+    { showContextNodes: true }
+  );
+
+  assert.equal(layout.totalRows, 3);
+  const ctxIds = layout.nodes.filter((n) => n.isContext).map((n) => n.originalNodeId);
+  assert.deepEqual(ctxIds, ['ctx-top']);
+  const topCtx = layout.nodes.find((n) => n.originalNodeId === 'ctx-top')!;
+  assert.equal(topCtx.linkedStepIndex, 0);
+  assert.match(topCtx.contextReason ?? '', /گام 1/);
+});
+
+test('estimateEdgeLabelWidth, computeFitTransform, and computeFocusPanForNode return bounded geometry', () => {
+  assert.ok(estimateEdgeLabelWidth('اعتبارسنجی فرم') >= 90);
+  assert.ok(estimateEdgeLabelWidth('متن بسیار طولانی برای تست حداکثر عرض برچسب روی یال گراف') <= 188);
+
+  const fit = computeFitTransform(1000, 600, 0.9);
+  assert.equal(fit.zoom, 0.9);
+  assert.equal(fit.pan.x, 50);
+  assert.equal(fit.pan.y, 30);
+
+  const sampleNode: PositionedFlowNode = {
+    renderId: 's0',
+    originalNodeId: 'n0',
+    title: 'تست',
+    label: 'testFn',
+    layerKind: 'logic',
+    x: 200,
+    y: 150,
+    width: 228,
+    height: 98,
+    stepIndex: 0,
+    phase: 'entry',
+    row: 0,
+    col: 0,
+    isContext: false,
+  };
+  const pan = computeFocusPanForNode(sampleNode, 1000, 600, 1.5);
+  assert.deepEqual(pan, { x: 200, y: 75 });
 });

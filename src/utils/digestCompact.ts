@@ -7,7 +7,30 @@ export interface DigestSymbolEntry {
 export interface DigestRankedFileEntry {
   file: string;
   score?: number;
+  community?: number;
+  domain?: string;
+  entryKind?: string;
   symbols?: DigestSymbolEntry[];
+}
+
+export interface DigestFeatureSeedEntry {
+  id: string;
+  kind: string;
+  domain: string;
+  entryNodeId: string;
+  entryFile: string;
+  label: string;
+  communityCid?: number;
+  reason?: string;
+}
+
+export interface DigestCoverageStats {
+  totalFilesInGraph: number;
+  selectedFiles: number;
+  totalCommunities: number;
+  representedCommunities: number;
+  totalDomains: number;
+  representedDomains: number;
 }
 
 export interface DigestEdgeEntry {
@@ -35,6 +58,8 @@ export interface DigestLike extends Record<string, unknown> {
   surprisingConnections?: string[];
   rankedFiles?: DigestRankedFileEntry[];
   keyEdges?: DigestEdgeEntry[];
+  featureSeeds?: DigestFeatureSeedEntry[];
+  coverageStats?: DigestCoverageStats;
   sampleIndexedPaths?: string[];
 }
 
@@ -67,6 +92,7 @@ export function enforceDigestCharBudget<T extends DigestLike>(
         }))
       : [],
     keyEdges: Array.isArray(digest.keyEdges) ? [...digest.keyEdges] : [],
+    ...(Array.isArray(digest.featureSeeds) ? { featureSeeds: [...digest.featureSeeds] } : {}),
     sampleIndexedPaths: Array.isArray(digest.sampleIndexedPaths)
       ? [...digest.sampleIndexedPaths]
       : [],
@@ -99,7 +125,7 @@ export function enforceDigestCharBudget<T extends DigestLike>(
   }
   if (sizeOf() <= safeMax) return clone as T;
 
-  // Step 3: Iteratively shrink keyEdges, rankedFiles, symbols, and communities
+  // Step 3: Iteratively shrink keyEdges, rankedFiles, symbols, featureSeeds, and communities
   for (let round = 0; round < 10 && sizeOf() > safeMax; round++) {
     if (clone.keyEdges && clone.keyEdges.length > 12) {
       clone.keyEdges = clone.keyEdges.slice(0, Math.max(12, Math.floor(clone.keyEdges.length * 0.7)));
@@ -108,6 +134,12 @@ export function enforceDigestCharBudget<T extends DigestLike>(
       clone.rankedFiles = clone.rankedFiles.slice(
         0,
         Math.max(12, Math.floor(clone.rankedFiles.length * 0.75))
+      );
+    }
+    if (clone.featureSeeds && clone.featureSeeds.length > 6 && round >= 1) {
+      clone.featureSeeds = clone.featureSeeds.slice(
+        0,
+        Math.max(6, Math.floor(clone.featureSeeds.length * 0.75))
       );
     }
     if (clone.rankedFiles && round >= 2) {
@@ -187,6 +219,14 @@ export function shrinkProjectDigestForAI<T extends DigestLike>(
   const currentLen = JSON.stringify(digest).length;
   const targetMax = Math.max(4_000, Math.floor(currentLen * safeFactor));
 
+  const shrunkSeeds = Array.isArray(digest.featureSeeds)
+    ? digest.featureSeeds
+        .filter((s) =>
+          activeNodeIds.size === 0 || !s.entryNodeId ? true : activeNodeIds.has(s.entryNodeId)
+        )
+        .slice(0, scaled(digest.featureSeeds, 6))
+    : undefined;
+
   const next: DigestLike = {
     ...digest,
     ...(Array.isArray(digest.summaryLines)
@@ -206,6 +246,7 @@ export function shrinkProjectDigestForAI<T extends DigestLike>(
     ...(shrunkCommunities ? { communities: shrunkCommunities } : {}),
     ...(shrunkRanked ? { rankedFiles: shrunkRanked } : {}),
     ...(shrunkEdges ? { keyEdges: shrunkEdges } : {}),
+    ...(shrunkSeeds ? { featureSeeds: shrunkSeeds } : {}),
     ...(Array.isArray(digest.sampleIndexedPaths)
       ? {
           sampleIndexedPaths: digest.sampleIndexedPaths.slice(
@@ -245,6 +286,9 @@ export function compactDigestNodeIds<T extends DigestLike>(digest: T): {
     ? digest.rankedFiles.map((f) => ({
         file: f.file,
         ...(typeof f.score === 'number' ? { score: f.score } : {}),
+        ...(typeof f.community === 'number' ? { community: f.community } : {}),
+        ...(f.domain ? { domain: f.domain } : {}),
+        ...(f.entryKind ? { entryKind: f.entryKind } : {}),
         symbols: Array.isArray(f.symbols)
           ? f.symbols.map((s) => ({
               id: register(s.id),
@@ -263,11 +307,19 @@ export function compactDigestNodeIds<T extends DigestLike>(digest: T): {
       }))
     : digest.keyEdges;
 
+  const compactedSeeds = Array.isArray(digest.featureSeeds)
+    ? digest.featureSeeds.map((seed) => ({
+        ...seed,
+        entryNodeId: seed.entryNodeId ? register(seed.entryNodeId) : '',
+      }))
+    : digest.featureSeeds;
+
   return {
     compactedDigest: {
       ...digest,
       rankedFiles: compactedRanked,
       keyEdges: compactedEdges,
+      ...(compactedSeeds ? { featureSeeds: compactedSeeds } : {}),
     },
     aliasToNodeId,
   };
@@ -315,9 +367,22 @@ export function formatCompactDigestForPrompt(digest: DigestLike): string {
       const syms = Array.isArray(f.symbols)
         ? f.symbols.map((s) => `${s.id}:${s.label}(${s.degree ?? 1})`).join(', ')
         : '';
-      return `${f.file} => ${syms}`;
+      const metaParts: string[] = [];
+      if (typeof f.community === 'number') metaParts.push(`c${f.community}`);
+      if (f.entryKind) metaParts.push(f.entryKind);
+      if (f.domain && f.domain !== 'root') metaParts.push(f.domain);
+      const meta = metaParts.length > 0 ? ` [${metaParts.join(',')}]` : '';
+      return `${f.file}${meta} => ${syms}`;
     });
-    sections.push(`RANKED_FILES (id:symbol(deg)):\n${lines.join('\n')}`);
+    sections.push(`RANKED_FILES (file [comm,kind,domain] => id:symbol(deg)):\n${lines.join('\n')}`);
+  }
+
+  if (Array.isArray(digest.featureSeeds) && digest.featureSeeds.length > 0) {
+    const seedLines = digest.featureSeeds.map((seed) => {
+      const idPart = seed.entryNodeId ? `${seed.entryNodeId}@` : '';
+      return `- [${seed.kind}/${seed.domain}] ${idPart}${seed.entryFile} (${seed.label})`;
+    });
+    sections.push(`FEATURE_SEEDS (real detected entrypoints to cover):\n${seedLines.join('\n')}`);
   }
 
   if (Array.isArray(digest.keyEdges) && digest.keyEdges.length > 0) {

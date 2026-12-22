@@ -1,5 +1,6 @@
 import zlib from "node:zlib";
 import { hasIgnoredDirSegment, shouldIgnorePath } from "./src/utils/pathFilter.ts";
+import { deduplicateAndValidateFeatures } from "./src/utils/featureDiscovery.ts";
 
 export type AiStreamPhase = "connecting" | "thinking" | "generating";
 
@@ -1009,7 +1010,12 @@ export function repairAndParseJsonObject(raw: string): Record<string, unknown> |
 
 export function normalizeProjectAnalysisResult(
   rawObj: Record<string, unknown>,
-  fallbackProjectName?: string
+  fallbackProjectName?: string,
+  validation?: {
+    validNodeIds?: Set<string>;
+    nodeIdToFile?: Map<string, string>;
+    validFiles?: Set<string>;
+  }
 ): Record<string, unknown> | null {
   const projectTitle =
     typeof rawObj.projectTitle === "string" && rawObj.projectTitle.trim()
@@ -1043,7 +1049,7 @@ export function normalizeProjectAnalysisResult(
     }
   }
   const seenFeatureIds = new Set<string>();
-  const features = validRawFeatures
+  const rawNormalizedFeatures = validRawFeatures
     .map((f, idx) => {
       const title = typeof f.title === "string" ? f.title.trim() : "";
       const summary = typeof f.summary === "string" ? f.summary.trim() : "";
@@ -1072,9 +1078,12 @@ export function normalizeProjectAnalysisResult(
           ? f.involvedFiles.filter((file): file is string => typeof file === "string" && file.trim().length > 0)
           : [],
         outcomeSummary: typeof f.outcomeSummary === "string" ? f.outcomeSummary.trim() : summary,
+        ...(typeof f.domain === "string" && f.domain.trim() ? { domain: f.domain.trim() } : {}),
       };
     })
     .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  const features = deduplicateAndValidateFeatures(rawNormalizedFeatures, validation);
 
   if (!overviewStoryScript && !appSummary && features.length === 0) {
     return null;
@@ -1116,6 +1125,24 @@ export function normalizeFeatureWalkthroughResult(
     return null;
   };
 
+  const validEdgeKinds = new Set(["sequential", "branch", "error", "parallel", "return"]);
+  const validLayerKinds = new Set(["ui", "api", "validation", "logic", "db", "cache", "external"]);
+  const validLineRoles = new Set([
+    "guard",
+    "validation",
+    "transform",
+    "call",
+    "state",
+    "io",
+    "error",
+    "return",
+  ]);
+  const cleanOptStr = (val: unknown, maxLen: number): string | undefined => {
+    if (typeof val !== "string") return undefined;
+    const trimmed = val.trim().slice(0, maxLen);
+    return trimmed || undefined;
+  };
+
   const rawSteps = Array.isArray(rawObj.steps) ? rawObj.steps : [];
   const parsedSteps = rawSteps
     .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
@@ -1132,6 +1159,36 @@ export function normalizeFeatureWalkthroughResult(
         rawNodeId && (validNodeIds.size === 0 || validNodeIds.has(rawNodeId))
           ? rawNodeId
           : firstFallbackNodeId;
+      const rawFromNodeId = typeof s.fromNodeId === "string" ? s.fromNodeId.trim() : "";
+
+      const rawEdgeKind = typeof s.edgeKind === "string" ? s.edgeKind.trim() : "";
+      const edgeKind = validEdgeKinds.has(rawEdgeKind) ? rawEdgeKind : undefined;
+
+      const rawLayerKind = typeof s.layerKind === "string" ? s.layerKind.trim() : "";
+      const layerKind = validLayerKinds.has(rawLayerKind) ? rawLayerKind : undefined;
+
+      const ioHint = cleanOptStr(s.ioHint, 80);
+      const whyItExists = cleanOptStr(s.whyItExists, 500);
+      const ifRemovedOrFails = cleanOptStr(s.ifRemovedOrFails, 420);
+      const concreteExample = cleanOptStr(s.concreteExample, 380);
+
+      const seenTerms = new Set<string>();
+      const glossary = Array.isArray(s.glossary)
+        ? s.glossary
+            .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
+            .map((g) => ({
+              term: typeof g.term === "string" ? g.term.trim().slice(0, 60) : "",
+              meaning: typeof g.meaning === "string" ? g.meaning.trim().slice(0, 260) : "",
+            }))
+            .filter((g) => g.term.length > 0 && g.meaning.length > 0)
+            .filter((g) => {
+              const key = g.term.toLowerCase();
+              if (seenTerms.has(key)) return false;
+              seenTerms.add(key);
+              return true;
+            })
+            .slice(0, 5)
+        : [];
 
       const parsedStepStart = toFiniteNumber(s.startLine);
       const rawExps = Array.isArray(s.lineExplanations) ? s.lineExplanations : [];
@@ -1140,6 +1197,9 @@ export function normalizeFeatureWalkthroughResult(
         .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
         .map((e, expIdx) => {
           const parsedLine = toFiniteNumber(e.lineNumber);
+          const why = cleanOptStr(e.why, 400);
+          const rawRole = typeof e.role === "string" ? e.role.trim() : "";
+          const role = validLineRoles.has(rawRole) ? rawRole : undefined;
           return {
             lineNumber:
               parsedLine !== null
@@ -1147,6 +1207,8 @@ export function normalizeFeatureWalkthroughResult(
                 : (parsedStepStart !== null ? Math.max(1, Math.round(parsedStepStart)) : 1) + expIdx,
             codeLine: typeof e.codeLine === "string" ? e.codeLine : "",
             explanation: typeof e.explanation === "string" ? e.explanation.trim() : "",
+            ...(why ? { why } : {}),
+            ...(role ? { role } : {}),
           };
         })
         .filter((e) => e.explanation.length > 0)
@@ -1173,10 +1235,18 @@ export function normalizeFeatureWalkthroughResult(
         _phaseRank: phaseRank(rawPhase),
         _rawOrder: rawOrder,
         _originalIdx: originalIdx,
+        _rawFromNodeId: rawFromNodeId,
         phase: rawPhase,
         title: typeof s.title === "string" ? s.title.trim() : `گام ${originalIdx + 1}`,
         nodeId,
         edgeLabel: typeof s.edgeLabel === "string" ? s.edgeLabel.trim() : undefined,
+        ...(edgeKind ? { edgeKind } : {}),
+        ...(layerKind ? { layerKind } : {}),
+        ...(ioHint ? { ioHint } : {}),
+        ...(whyItExists ? { whyItExists } : {}),
+        ...(ifRemovedOrFails ? { ifRemovedOrFails } : {}),
+        ...(concreteExample ? { concreteExample } : {}),
+        ...(glossary.length > 0 ? { glossary } : {}),
         filePath: typeof s.filePath === "string" ? s.filePath.trim() : "",
         symbolName: typeof s.symbolName === "string" ? s.symbolName.trim() : "",
         startLine,
@@ -1194,9 +1264,19 @@ export function normalizeFeatureWalkthroughResult(
     return a._originalIdx - b._originalIdx;
   });
 
+  const earlierNodeIds = new Set<string>();
   const normalizedSteps = parsedSteps.map((s, idx) => {
-    const { _phaseRank: _pr, _rawOrder: _ro, _originalIdx: _oi, ...rest } = s;
-    const prevNodeId = idx > 0 ? parsedSteps[idx - 1].nodeId : undefined;
+    const { _phaseRank: _pr, _rawOrder: _ro, _originalIdx: _oi, _rawFromNodeId, ...rest } = s;
+    let resolvedFromNodeId: string | undefined;
+    if (idx > 0) {
+      if (_rawFromNodeId && _rawFromNodeId !== s.nodeId && earlierNodeIds.has(_rawFromNodeId)) {
+        resolvedFromNodeId = _rawFromNodeId;
+      } else {
+        resolvedFromNodeId = parsedSteps[idx - 1].nodeId;
+      }
+    }
+    earlierNodeIds.add(s.nodeId);
+
     return {
       ...rest,
       stepIndex: idx + 1,
@@ -1208,14 +1288,19 @@ export function normalizeFeatureWalkthroughResult(
             : s.phase === "entry" || s.phase === "completion"
               ? "execution"
               : s.phase,
-      ...(prevNodeId ? { fromNodeId: prevNodeId } : {}),
+      ...(resolvedFromNodeId ? { fromNodeId: resolvedFromNodeId } : {}),
     };
   });
+
+  const featureGoal = cleanOptStr(rawObj.featureGoal, 450);
+  const analogy = cleanOptStr(rawObj.analogy, 320);
 
   return {
     featureId: typeof rawObj.featureId === "string" ? rawObj.featureId.trim() : "feature",
     featureTitle:
       typeof rawObj.featureTitle === "string" ? rawObj.featureTitle.trim() : "تحلیل قابلیت",
+    ...(featureGoal ? { featureGoal } : {}),
+    ...(analogy ? { analogy } : {}),
     entryPointSummary:
       typeof rawObj.entryPointSummary === "string" ? rawObj.entryPointSummary.trim() : "",
     completionSummary:

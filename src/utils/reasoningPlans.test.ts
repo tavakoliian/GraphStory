@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   REASONING_PLAN_LIST,
+  computeFeatureCountRange,
   getReasoningPlan,
   normalizeReasoningLevel,
 } from './reasoningPlans';
@@ -23,4 +24,12 @@ test('getReasoningPlan scales digest and feature depth progressively across low,
   assert.ok(low.maxRankedFiles < med.maxRankedFiles && med.maxRankedFiles < high.maxRankedFiles);
   assert.ok(low.maxKeyEdges < med.maxKeyEdges && med.maxKeyEdges < high.maxKeyEdges);
   assert.ok(low.maxIndexedSamples < med.maxIndexedSamples && med.maxIndexedSamples < high.maxIndexedSamples);
+});
+
+test('computeFeatureCountRange expands beyond 12 features for large multi-domain repos', () => {
+  const smallLow = computeFeatureCountRange('low', 12, 3, 4);
+  const largeHigh = computeFeatureCountRange('high', 95, 16, 20);
+  assert.ok(smallLow.max <= 10);
+  assert.ok(largeHigh.max >= 20 && largeHigh.max <= 28);
+  assert.ok(largeHigh.min > smallLow.min);
 });

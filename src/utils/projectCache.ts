@@ -75,6 +75,8 @@ export function buildAnalysisCacheKey(params: {
   return `v${CACHE_SCHEMA_VERSION}:analysis:${params.fingerprint}:${configSig}`;
 }
 
+const WALKTHROUGH_SCHEMA_VERSION = 2;
+
 export function buildWalkthroughCacheKey(params: {
   fingerprint: string;
   provider: string;
@@ -86,7 +88,7 @@ export function buildWalkthroughCacheKey(params: {
   const configSig = stableHashString(
     `${params.provider}|${params.baseUrl.trim()}|${params.model.trim()}|${params.reasoningLevel}|${params.featureId}`
   );
-  return `v${CACHE_SCHEMA_VERSION}:walkthrough:${params.fingerprint}:${configSig}`;
+  return `v${CACHE_SCHEMA_VERSION}-w${WALKTHROUGH_SCHEMA_VERSION}:walkthrough:${params.fingerprint}:${configSig}`;
 }
 
 interface CacheRecord<T> {

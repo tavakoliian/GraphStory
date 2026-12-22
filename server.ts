@@ -37,6 +37,7 @@ import {
   synthesizeSpeechWithOpenAi,
 } from "./serverProviders.ts";
 import {
+  computeFeatureCountRange,
   getReasoningPlan,
   normalizeReasoningLevel,
 } from "./src/utils/reasoningPlans.ts";
@@ -48,6 +49,11 @@ import {
   shrinkProjectDigestForAI,
   type DigestLike,
 } from "./src/utils/digestCompact.ts";
+import {
+  deduplicateAndValidateFeatures,
+  type NormalizedFeatureCandidate,
+} from "./src/utils/featureDiscovery.ts";
+import { normalizePathSlashes } from "./src/utils/pathFilter.ts";
 import { getSpeakableSpeechChunks, mergeWavBuffers } from "./speechHelpers.ts";
 
 if (fs.existsSync(path.resolve(process.cwd(), ".env.local"))) {
@@ -285,25 +291,121 @@ const MAP_CHUNK_SCHEMA = {
   required: ["moduleSummary", "candidateFeatures"],
 };
 
+const DISCOVER_MORE_FEATURES_SCHEMA = {
+  type: "object",
+  properties: {
+    features: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          title: { type: "string" },
+          summary: { type: "string" },
+          category: { type: "string" },
+          entryNodeId: { type: "string" },
+          entryFile: { type: "string" },
+          involvedNodeIds: { type: "array", items: { type: "string" } },
+          involvedFiles: { type: "array", items: { type: "string" } },
+          outcomeSummary: { type: "string" },
+          domain: { type: "string" },
+        },
+        required: [
+          "id",
+          "title",
+          "summary",
+          "category",
+          "entryNodeId",
+          "entryFile",
+          "involvedNodeIds",
+          "involvedFiles",
+          "outcomeSummary",
+        ],
+      },
+    },
+  },
+  required: ["features"],
+};
+
+function buildGraphValidationMaps(
+  digest: DigestLike,
+  aliasToNodeId: Map<string, string>
+): {
+  validNodeIds: Set<string>;
+  nodeIdToFile: Map<string, string>;
+  validFiles: Set<string>;
+} {
+  const validNodeIds = new Set<string>();
+  const nodeIdToFile = new Map<string, string>();
+  const validFiles = new Set<string>();
+
+  for (const rawId of aliasToNodeId.values()) {
+    if (rawId) validNodeIds.add(rawId);
+  }
+  if (Array.isArray(digest.rankedFiles)) {
+    for (const f of digest.rankedFiles) {
+      if (f.file) {
+        validFiles.add(normalizePathSlashes(f.file).replace(/^\.\//, "").toLowerCase());
+      }
+      for (const s of f.symbols ?? []) {
+        if (s?.id) {
+          validNodeIds.add(s.id);
+          if (f.file) nodeIdToFile.set(s.id, f.file);
+        }
+      }
+    }
+  }
+  if (Array.isArray(digest.featureSeeds)) {
+    for (const seed of digest.featureSeeds) {
+      if (seed.entryFile) {
+        validFiles.add(normalizePathSlashes(seed.entryFile).replace(/^\.\//, "").toLowerCase());
+      }
+      if (seed.entryNodeId) {
+        validNodeIds.add(seed.entryNodeId);
+        if (seed.entryFile) nodeIdToFile.set(seed.entryNodeId, seed.entryFile);
+      }
+    }
+  }
+  if (Array.isArray(digest.sampleIndexedPaths)) {
+    for (const p of digest.sampleIndexedPaths) {
+      if (typeof p === "string" && p.trim()) {
+        validFiles.add(normalizePathSlashes(p).replace(/^\.\//, "").toLowerCase());
+      }
+    }
+  }
+  return { validNodeIds, nodeIdToFile, validFiles };
+}
+
+function getDynamicFeaturesRangeLabel(
+  level: ReturnType<typeof normalizeReasoningLevel>,
+  targetDigest: DigestLike
+): string {
+  const rankedCount = Array.isArray(targetDigest.rankedFiles) ? targetDigest.rankedFiles.length : 0;
+  const communityCount = Array.isArray(targetDigest.communities) ? targetDigest.communities.length : 0;
+  const seedCount = Array.isArray(targetDigest.featureSeeds) ? targetDigest.featureSeeds.length : 0;
+  return computeFeatureCountRange(level, rankedCount, communityCount, seedCount).label;
+}
+
 function buildDirectAnalyzePrompt(params: {
   plan: ReturnType<typeof getReasoningPlan>;
   hasSourceCode: boolean;
   targetDigest: DigestLike;
 }): string {
   const { plan, hasSourceCode, targetDigest } = params;
+  const dynamicFeaturesRange = getDynamicFeaturesRangeLabel(plan.id, targetDigest);
   return [
     "شما یک معمار ارشد نرم‌افزار و قصه‌گوی فنی هستید که پروژه‌های نرم‌افزاری را به زبان فارسی روان، داستانی و آموزشی توضیح می‌دهید.",
     `راهنمای پلن انتخاب‌شده (${plan.title} - ${plan.levelLabel}): ${plan.systemHint}`,
     "بر اساس داده‌های ساختاریافته زیر که از خروجی ابزار Graphify استخراج شده‌اند:",
     `۱. یک داستان کلی و جذاب (overviewStoryScript) به زبان فارسی بنویسید که مخصوص تبدیل به صدا (TTS) باشد؛ بنابراین از علامت‌های مارک‌داون، بکتیک، کدنویسی یا خط تیره تزیینی استفاده نکنید. هرگز متن را به فهرست‌کردن نام فایل‌ها یا نام توابع محدود نکنید؛ به‌جای آن توضیح دهید این اپلیکیشن چه مسئله‌ای را حل می‌کند، هر لایه معماری چرا ساخته شده و درخواست کاربر چگونه از شروع تا نتیجه نهایی پردازش می‌شود (حدود ${plan.storyWordRange}).`,
     `۲. بخش‌های اصلی داستان را در ${plan.chaptersRange} دسته‌بندی کنید (overviewChapters).`,
-    `۳. فهرستی از ${plan.featuresRange} واقعی این اپلیکیشن استخراج کنید (features — بر اساس routeها، action/loaderها، سرویس‌ها و هاب‌های گراف). برای هر قابلیت:`,
+    `۳. فهرستی از ${dynamicFeaturesRange} استخراج کنید (features — بر اساس FEATURE_SEEDS، routeها، action/loaderها، کنترلرها، jobs، webhooks، سرویس‌ها و هاب‌های گراف). تمام دامنه‌های مختلف پروژه را پوشش دهید و ماژول‌های کوچک‌تر (تنظیمات، اعلان، گزارش، cron یا ادمین) را حذف نکنید. برای هر قابلیت:`,
     "   - id یکتا و انگلیسی کوتاه",
     "   - title فارسی شفاف و کاربردی",
     "   - summary توضیح یک‌خطی فارسی",
     "   - category دسته‌بندی کوتاه فارسی (مثل احراز هویت، مدیریت دوره‌ها، آزمون و ارزیابی، پرداخت، داشبورد)",
-    "   - entryNodeId حتماً یکی از idهای کوتاه گره‌ها (مثل n1, n2) در بخش RANKED_FILES باشد",
-    "   - entryFile مسیر فایل ورودی واقعی از بخش RANKED_FILES",
+    "   - entryNodeId حتماً یکی از idهای کوتاه گره‌ها (مثل n1, n2) در بخش RANKED_FILES یا FEATURE_SEEDS باشد",
+    "   - entryFile مسیر فایل ورودی واقعی از بخش RANKED_FILES یا FEATURE_SEEDS",
     "   - involvedNodeIds آرایه‌ای از چند id کوتاه گره مرتبط از بخش RANKED_FILES",
     "   - involvedFiles آرایه‌ای از مسیر فایل‌های مرتبط از بخش RANKED_FILES",
     "   - outcomeSummary خلاصه فارسی نتیجه نهایی اجرای این قابلیت",
@@ -316,14 +418,18 @@ function buildDirectAnalyzePrompt(params: {
   ].join("\n");
 }
 
-function normalizeMapChunkSummary(raw: unknown, chunkIndex: number): MapChunkSummary | null {
+function normalizeMapChunkSummary(
+  raw: unknown,
+  chunkIndex: number,
+  maxCandidates = 8
+): MapChunkSummary | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as { moduleSummary?: unknown; candidateFeatures?: unknown };
   const moduleSummary = typeof rec.moduleSummary === "string" ? rec.moduleSummary.trim() : "";
   const candidateFeatures = Array.isArray(rec.candidateFeatures)
     ? rec.candidateFeatures
         .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
-        .slice(0, 5)
+        .slice(0, Math.max(4, maxCandidates))
         .map((f) => ({
           title: typeof f.title === "string" ? f.title.trim() : "",
           summary: typeof f.summary === "string" ? f.summary.trim() : "",
@@ -336,6 +442,7 @@ function normalizeMapChunkSummary(raw: unknown, chunkIndex: number): MapChunkSum
           involvedFiles: Array.isArray(f.involvedFiles)
             ? f.involvedFiles.filter((x): x is string => typeof x === "string")
             : [],
+          ...(typeof f.domain === "string" && f.domain.trim() ? { domain: f.domain.trim() } : {}),
         }))
         .filter((f) => f.title && f.entryFile)
     : [];
@@ -372,7 +479,7 @@ app.post("/api/analyze-jobs", (req, res) => {
     const compactedDigest = enforceDigestCharBudget(preBudgetCompacted, plan.maxDigestChars);
     const useMapReduce = shouldUseMapReduceForDigest(compactedDigest, level);
     const chunks = useMapReduce
-      ? splitDigestIntoChunks(compactedDigest, { maxFilesPerChunk: 24, maxChunks: 4 })
+      ? splitDigestIntoChunks(compactedDigest, { maxFilesPerChunk: 24, maxChunks: 6 })
       : [];
     const effectiveMode = chunks.length >= 2 ? "map-reduce" : "direct";
 
@@ -470,41 +577,71 @@ app.post("/api/analyze-jobs", (req, res) => {
 
         if (effectiveMode === "map-reduce") {
           let completedChunks = 0;
-          updateJobProgress(10, `مرحله ۱ از ۲: تحلیل موازی ${chunks.length} بخش پروژه...`);
+          const mapLevel = level === "high" ? "high" : level === "medium" ? "medium" : "low";
+          const dynamicFeaturesRange = getDynamicFeaturesRangeLabel(level, compactedDigest);
+          updateJobProgress(10, `مرحله ۱ از ۲: تحلیل موازی ${chunks.length} خوشه پروژه...`);
+
+          const runSingleMapChunk = async (
+            chunkObj: (typeof chunks)[number],
+            retryMode = false
+          ): Promise<MapChunkSummary | null> => {
+            const effectiveChunk = retryMode
+              ? {
+                  ...chunkObj,
+                  rankedFiles: chunkObj.rankedFiles.slice(
+                    0,
+                    Math.max(10, Math.ceil(chunkObj.rankedFiles.length * 0.7))
+                  ),
+                  keyEdges: chunkObj.keyEdges.slice(0, 45),
+                }
+              : chunkObj;
+            const mapPrompt = buildMapChunkPrompt(
+              fallbackName,
+              effectiveChunk,
+              plan.maxMapCandidates
+            );
+            const mapRaw = await streamProjectAnalysisAcrossProviders({
+              execConfig,
+              defaultAiClient: ai,
+              prompt: mapPrompt,
+              systemInstruction:
+                "فقط JSON معتبر مطابق schema برگردان. توضیحات دقیق فارسی درباره تمام قابلیت‌های واقعی و متمایز همین بخش بنویس.",
+              level: retryMode ? "medium" : mapLevel,
+              schema: MAP_CHUNK_SCHEMA,
+              isAborted: isJobAborted,
+              onStartThinking: () => {},
+              onThoughtHint: () => {},
+              onTextChunk: () => {},
+              streamTimeouts: { fallbackTimeoutMs: 90_000 },
+            });
+            const repairedMap = repairAndParseJsonObject(mapRaw);
+            return normalizeMapChunkSummary(repairedMap, chunkObj.index, plan.maxMapCandidates);
+          };
 
           const chunkSummariesRaw = await runWithConcurrency(chunks, 2, async (chunk) => {
             if (isJobAborted()) return null;
-            const mapPrompt = buildMapChunkPrompt(fallbackName, chunk);
+            let normalizedMap: MapChunkSummary | null = null;
             try {
-              const mapRaw = await streamProjectAnalysisAcrossProviders({
-                execConfig,
-                defaultAiClient: ai,
-                prompt: mapPrompt,
-                systemInstruction:
-                  "فقط JSON معتبر مطابق schema برگردان. توضیحات کوتاه و دقیق فارسی درباره قابلیت‌ها و نقش ماژول‌های همین بخش بنویس.",
-                level: "low",
-                schema: MAP_CHUNK_SCHEMA,
-                isAborted: isJobAborted,
-                onStartThinking: () => {},
-                onThoughtHint: () => {},
-                onTextChunk: () => {},
-                streamTimeouts: { fallbackTimeoutMs: 75_000 },
-              });
-              const repairedMap = repairAndParseJsonObject(mapRaw);
-              const normalizedMap = normalizeMapChunkSummary(repairedMap, chunk.index);
-              completedChunks += 1;
-              analysisJobStore.updateJob(job.jobId, { completedChunks });
-              const mapPercent = 10 + Math.round((completedChunks / chunks.length) * 42);
-              updateJobProgress(
-                mapPercent,
-                `مرحله ۱ از ۲: بخش ${completedChunks} از ${chunks.length} تحلیل شد...`
-              );
-              return normalizedMap;
+              normalizedMap = await runSingleMapChunk(chunk, false);
             } catch {
-              completedChunks += 1;
-              analysisJobStore.updateJob(job.jobId, { completedChunks });
-              return null;
+              normalizedMap = null;
             }
+            // Retry malformed or failed chunk once before dropping it
+            if (!normalizedMap && !isJobAborted()) {
+              try {
+                normalizedMap = await runSingleMapChunk(chunk, true);
+              } catch {
+                normalizedMap = null;
+              }
+            }
+            completedChunks += 1;
+            analysisJobStore.updateJob(job.jobId, { completedChunks });
+            const mapPercent = 10 + Math.round((completedChunks / chunks.length) * 42);
+            updateJobProgress(
+              mapPercent,
+              `مرحله ۱ از ۲: بخش ${completedChunks} از ${chunks.length} تحلیل شد...`
+            );
+            return normalizedMap;
           });
 
           if (isJobAborted()) return;
@@ -520,7 +657,7 @@ app.post("/api/analyze-jobs", (req, res) => {
               planSystemHint: plan.systemHint,
               storyWordRange: plan.storyWordRange,
               chaptersRange: plan.chaptersRange,
-              featuresRange: plan.featuresRange,
+              featuresRange: dynamicFeaturesRange,
               hasSourceCode: Boolean(hasSourceCode),
               compactedDigest,
               chunkSummaries: validSummaries,
@@ -576,8 +713,20 @@ app.post("/api/analyze-jobs", (req, res) => {
         }
 
         const repaired = repairAndParseJsonObject(finalText);
-        const rawParsed = repaired ? normalizeProjectAnalysisResult(repaired, fallbackName) : null;
-        const parsed = rawParsed ? expandAnalysisNodeIds(rawParsed, aliasToNodeId) : null;
+        const validationMaps = buildGraphValidationMaps(sanitizedDigest, aliasToNodeId);
+        const rawParsed = repaired
+          ? normalizeProjectAnalysisResult(repaired, fallbackName)
+          : null;
+        const expanded = rawParsed ? expandAnalysisNodeIds(rawParsed, aliasToNodeId) : null;
+        const parsed = expanded
+          ? {
+              ...expanded,
+              features: deduplicateAndValidateFeatures(
+                (expanded.features as NormalizedFeatureCandidate[]) ?? [],
+                validationMaps
+              ),
+            }
+          : null;
 
         if (!parsed) {
           analysisJobStore.updateJob(job.jobId, {
@@ -644,6 +793,154 @@ app.get("/api/analyze-jobs/:jobId", (req, res) => {
 app.post("/api/analyze-jobs/:jobId/cancel", (req, res) => {
   const ok = analysisJobStore.cancelJob(req.params.jobId);
   res.json({ ok });
+});
+
+app.post("/api/discover-more-features", async (req, res) => {
+  let execProvider: "gemini" | "openai" | "anthropic" = "gemini";
+  let execApiKey: string | undefined = getGeminiApiKey();
+
+  try {
+    const { digest, existingFeatures, reasoningLevel, providerConfig } = req.body ?? {};
+    if (!digest || typeof digest !== "object") {
+      res.status(400).json({ error: "اطلاعات گراف پروژه ارسال نشده است." });
+      return;
+    }
+
+    const execConfig = resolveProviderExecConfig(providerConfig, getGeminiApiKey());
+    execProvider = execConfig.provider;
+    execApiKey = execConfig.apiKey;
+    if (!execConfig.apiKey) {
+      const err = formatProviderRuntimeError(execConfig.provider, new Error("Missing API key"), undefined);
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+
+    const level = normalizeReasoningLevel(reasoningLevel);
+    const plan = getReasoningPlan(level);
+    const sanitizedDigest = sanitizeDigestForAI(digest as Record<string, unknown>) as DigestLike;
+    const { compactedDigest: preBudgetCompacted, aliasToNodeId } = compactDigestNodeIds(sanitizedDigest);
+    const compactedDigest = enforceDigestCharBudget(preBudgetCompacted, plan.maxDigestChars);
+
+    const existingList = Array.isArray(existingFeatures) ? existingFeatures : [];
+    const coveredFiles = new Set<string>();
+    const existingLines: string[] = [];
+    for (const feat of existingList) {
+      if (!feat || typeof feat !== "object") continue;
+      const rec = feat as { title?: unknown; entryFile?: unknown; involvedFiles?: unknown };
+      const title = typeof rec.title === "string" ? rec.title.trim() : "";
+      const entryFile = typeof rec.entryFile === "string" ? rec.entryFile.trim() : "";
+      if (entryFile) coveredFiles.add(normalizePathSlashes(entryFile).replace(/^\.\//, "").toLowerCase());
+      if (Array.isArray(rec.involvedFiles)) {
+        for (const f of rec.involvedFiles) {
+          if (typeof f === "string" && f.trim()) {
+            coveredFiles.add(normalizePathSlashes(f).replace(/^\.\//, "").toLowerCase());
+          }
+        }
+      }
+      if (title) {
+        existingLines.push(`- ${title}${entryFile ? ` (${entryFile})` : ""}`);
+      }
+    }
+
+    const allSeeds = Array.isArray(compactedDigest.featureSeeds) ? compactedDigest.featureSeeds : [];
+    const uncoveredSeeds = allSeeds.filter(
+      (s) => !coveredFiles.has(normalizePathSlashes(s.entryFile || "").replace(/^\.\//, "").toLowerCase())
+    );
+    const focusedDigest: DigestLike = {
+      ...compactedDigest,
+      featureSeeds: uncoveredSeeds.length > 0 ? uncoveredSeeds : allSeeds,
+    };
+
+    const prompt = [
+      "شما یک معمار ارشد نرم‌افزار هستید که به دنبال قابلیت‌های واقعیِ **کشف‌نشده** در گراف پروژه می‌گردید.",
+      `قابلیت‌های زیر قبلاً استخراج شده‌اند و نباید هیچ‌کدام دوباره تکرار یا بازنویسی شوند:`,
+      existingLines.length > 0 ? existingLines.join("\n") : "(هنوز قابلیتی ثبت نشده)",
+      "",
+      "وظیفه تو:",
+      "۱. بر اساس بخش‌های پوشش‌داده‌نشده در FEATURE_SEEDS، RANKED_FILES و KEY_EDGES، بین ۳ تا ۸ قابلیت واقعی و متمایزِ **جدید** استخراج کن (features).",
+      "۲. روی ماژول‌های حاشیه‌ای یا نادیده‌گرفته‌شده (تنظیمات، اعلان، گزارش‌گیری، ادمین، cron، webhook، CLI، کش، مجوزها، صادرات/واردات داده و مسیرهای API فرعی) تمرکز کن.",
+      "۳. اگر هیچ قابلیت واقعی جدیدی باقی نمانده است، آرایه خالی features: [] برگردان. هرگز قابلیت تکراری یا ساختگی نساز.",
+      "۴. entryNodeId و involvedNodeIds حتماً از idهای کوتاه واقعی (مثل n1, n2) و مسیر فایل‌ها از RANKED_FILES باشند.",
+      "",
+      "داده فشرده گراف پروژه:",
+      formatCompactDigestForPrompt(focusedDigest),
+    ].join("\n");
+
+    let clientClosed = false;
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        clientClosed = true;
+      }
+    });
+
+    const rawText = await streamProjectAnalysisAcrossProviders({
+      execConfig,
+      defaultAiClient: ai,
+      prompt,
+      systemInstruction:
+        "فقط JSON معتبر مطابق schema برگردان. همه متون فارسی، دقیق و مبتنی بر فایل‌ها و گره‌های واقعی باشند و هیچ قابلیت تکراری برنگردان.",
+      level,
+      schema: DISCOVER_MORE_FEATURES_SCHEMA,
+      isAborted: () => clientClosed,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+      streamTimeouts: { fallbackTimeoutMs: 90_000 },
+    });
+
+    if (clientClosed) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    const repaired = repairAndParseJsonObject(rawText.trim());
+    const rawFeatures = Array.isArray(repaired?.features) ? repaired.features : [];
+    const normalizedCandidates: NormalizedFeatureCandidate[] = rawFeatures
+      .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+      .map((f, idx) => {
+        const title = typeof f.title === "string" ? f.title.trim() : "";
+        const summary = typeof f.summary === "string" ? f.summary.trim() : "";
+        return {
+          id:
+            typeof f.id === "string" && f.id.trim()
+              ? f.id.trim()
+              : `discovered-${existingList.length + idx + 1}`,
+          title,
+          summary: summary || title,
+          category:
+            typeof f.category === "string" && f.category.trim() ? f.category.trim() : "قابلیت تکمیلی",
+          entryNodeId: typeof f.entryNodeId === "string" ? f.entryNodeId.trim() : "",
+          entryFile: typeof f.entryFile === "string" ? f.entryFile.trim() : "",
+          involvedNodeIds: Array.isArray(f.involvedNodeIds)
+            ? f.involvedNodeIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            : [],
+          involvedFiles: Array.isArray(f.involvedFiles)
+            ? f.involvedFiles.filter((file): file is string => typeof file === "string" && file.trim().length > 0)
+            : [],
+          outcomeSummary: typeof f.outcomeSummary === "string" ? f.outcomeSummary.trim() : summary,
+          ...(typeof f.domain === "string" && f.domain.trim() ? { domain: f.domain.trim() } : {}),
+        };
+      })
+      .filter((f) => f.title.length > 0);
+
+    const expanded = expandAnalysisNodeIds({ features: normalizedCandidates }, aliasToNodeId);
+    const validationMaps = buildGraphValidationMaps(sanitizedDigest, aliasToNodeId);
+    const validatedNew = deduplicateAndValidateFeatures(
+      (expanded.features as NormalizedFeatureCandidate[]) ?? [],
+      validationMaps
+    ).map((f) => ({
+      ...f,
+      source: "discovered" as const,
+    }));
+
+    res.json({
+      features: validatedNew,
+      remainingSeedCount: Math.max(0, uncoveredSeeds.length - validatedNew.length),
+    });
+  } catch (err) {
+    const friendly = formatProviderRuntimeError(execProvider, err, execApiKey);
+    res.status(friendly.status).json({ error: friendly.message });
+  }
 });
 
 app.post("/api/analyze-project", async (req, res) => {
@@ -863,8 +1160,18 @@ app.post("/api/analyze-project", async (req, res) => {
       typeof (sanitizedDigest as { projectName?: unknown }).projectName === "string"
         ? ((sanitizedDigest as { projectName?: string }).projectName ?? "")
         : "";
+    const validationMaps = buildGraphValidationMaps(sanitizedDigest, aliasToNodeId);
     const rawParsed = repaired ? normalizeProjectAnalysisResult(repaired, fallbackName) : null;
-    const parsed = rawParsed ? expandAnalysisNodeIds(rawParsed, aliasToNodeId) : null;
+    const expanded = rawParsed ? expandAnalysisNodeIds(rawParsed, aliasToNodeId) : null;
+    const parsed = expanded
+      ? {
+          ...expanded,
+          features: deduplicateAndValidateFeatures(
+            (expanded.features as NormalizedFeatureCandidate[]) ?? [],
+            validationMaps
+          ),
+        }
+      : null;
 
     if (!parsed) {
       const providerLabel =
@@ -919,6 +1226,8 @@ const FEATURE_WALKTHROUGH_SCHEMA = {
   properties: {
     featureId: { type: "string" },
     featureTitle: { type: "string" },
+    featureGoal: { type: "string" },
+    analogy: { type: "string" },
     entryPointSummary: { type: "string" },
     completionSummary: { type: "string" },
     fullAudioScript: { type: "string" },
@@ -933,6 +1242,29 @@ const FEATURE_WALKTHROUGH_SCHEMA = {
           nodeId: { type: "string" },
           fromNodeId: { type: "string" },
           edgeLabel: { type: "string" },
+          edgeKind: {
+            type: "string",
+            enum: ["sequential", "branch", "error", "parallel", "return"],
+          },
+          layerKind: {
+            type: "string",
+            enum: ["ui", "api", "validation", "logic", "db", "cache", "external"],
+          },
+          ioHint: { type: "string" },
+          whyItExists: { type: "string" },
+          ifRemovedOrFails: { type: "string" },
+          concreteExample: { type: "string" },
+          glossary: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                term: { type: "string" },
+                meaning: { type: "string" },
+              },
+              required: ["term", "meaning"],
+            },
+          },
           filePath: { type: "string" },
           symbolName: { type: "string" },
           startLine: { type: "integer" },
@@ -946,6 +1278,11 @@ const FEATURE_WALKTHROUGH_SCHEMA = {
                 lineNumber: { type: "integer" },
                 codeLine: { type: "string" },
                 explanation: { type: "string" },
+                why: { type: "string" },
+                role: {
+                  type: "string",
+                  enum: ["guard", "validation", "transform", "call", "state", "io", "error", "return"],
+                },
               },
               required: ["lineNumber", "codeLine", "explanation"],
             },
@@ -979,7 +1316,7 @@ const FEATURE_WALKTHROUGH_SCHEMA = {
 };
 
 const FEATURE_SYSTEM_INSTRUCTION =
-  "فقط JSON ساختاریافته مطابق schema برگردان. تو یک مربی ارشد نرم‌افزار و قصه‌گوی فنی هستی: از تکرار خشک و سطحی نام توابع یا متدها شدیداً پرهیز کن. برای خطوط کلیدی کد و در کل روایت‌های صوتی، با زبان فارسی دقیق و آموزشی توضیح بده کد «چه کاری» انجام می‌دهد، «چرا» این خط لازم است و «چه تغییری» در داده یا وضعیت برنامه ایجاد می‌کند. ترتیب گام‌ها باید کاملاً منظم از entry به execution و در نهایت completion باشد.";
+  "فقط JSON ساختاریافته مطابق schema برگردان. تو یک مربی ارشد، صبور و بسیار دقیق نرم‌افزار هستی که برای یک مبتدیِ باهوش که اولین‌بار است این سورس‌کد را می‌بیند توضیح می‌دهی. توضیح سطحی، کوتاه یا اسم‌خوانیِ صرف اکیداً ممنوع است: برای کل قابلیت و برای تک‌تک گام‌ها و خطوط کلیدی باید کاملاً روشن کنی (۱) این کد چه نیازی را برطرف می‌کند و چرا نوشته شده، (۲) دقیقاً چه کاری روی داده انجام می‌دهد، (۳) اگر حذف شود یا خطا بدهد چه رخ می‌دهد، (۴) یک مثال عینی از داده ورودی ← خروجی نشان دهی و (۵) اصطلاحات فنی کلیدی را به زبان ساده معنی کنی. همچنین برای دیاگرام، برچسب یال فارسی کوتاه (نه 'calls')، layerKind دقیق و مسیرهای شاخه‌ای/خطای واقعی کد را مشخص کن.";
 
 function prepareFeatureAnalysisInput(body: Record<string, unknown>) {
   const {
@@ -1034,13 +1371,19 @@ function prepareFeatureAnalysisInput(body: Record<string, unknown>) {
     `یک مسیر گام‌به‌گام از ورود درخواست تا نتیجه نهایی در ${stepsTarget} طراحی کن:`,
     "- گام ۱ با phase='entry' (ورود درخواست و ورودی‌ها)، گام‌های میانی با phase='execution' (منطق و تبدیل داده به ترتیب اجرا)، و گام آخر با phase='completion' (خروجی نهایی/ذخیره‌سازی).",
     "",
-    "قواعد الزامی:",
-    "۱. ممنوعیت اسم‌خوانیِ صرف: در narration، lineExplanations و fullAudioScript هرگز فقط نام تابع یا متد را نگو؛ دقیق توضیح بده هر بخش چه کاری انجام می‌دهد، چه داده‌ای تغییر می‌کند و چرا لازم است.",
-    "۲. هر nodeId باید دقیقاً یکی از idهای subgraphNodes باشد و fromNodeId گره گام قبلی در زنجیره باشد.",
+    "قواعد الزامی آموزشی (مبتدی‌پسند و عمیق):",
+    "۱. ممنوعیت مطلق توضیح سطحی و اسم‌خوانیِ صرف: هیچ‌گاه ننویس «تابع X فراخوانی می‌شود» یا «این خط Y را بررسی می‌کند». همیشه بگو چه نیازی دارد، چه داده‌ای می‌گیرد، چه تغییری می‌دهد و چرا بدون آن برنامه ناقص یا ناامن می‌شود.",
+    "۲. سطح قابلیت: فیلد featureGoal را در ۱ تا ۲ جمله ساده فارسی بنویس (این قابلیت چه مشکلی از کاربر را حل می‌کند). اگر تشبیه واقعی مفیدی به فهم سریع کمک می‌کند، analogy را در ۱ جمله ملموس بنویس.",
+    "۳. سطح هر گام (فیلدهای آموزشی اجباری برای هر گام):",
+    "   - whyItExists: در ۲ جمله دقیق بگو این گام دقیقاً چه نیازی را برطرف می‌کند و چرا جایگاهش در این نقطه از مسیر است.",
+    "   - ifRemovedOrFails: در ۱ تا ۲ جمله بگو اگر این گام حذف شود یا خطا بدهد چه پیامدی برای کاربر یا داده رخ می‌دهد.",
+    "   - concreteExample: یک مثال عینی و کوتاه از تبدیل داده (ورودی نمونه ← تغییر ← خروجی نمونه) منطبق با منطق واقعی کد بنویس.",
+    "   - glossary: تا حداکثر ۳ اصطلاح فنی که یک مبتدی ممکن است نداند را به شکل {term, meaning} در ۱ جمله کوتاه و ساده تعریف کن.",
+    "۴. دیاگرام و جریان: هر nodeId باید دقیقاً یکی از idهای subgraphNodes باشد. اگر کد واقعاً شرط، شاخه جایگزین، مسیر خطا یا فراخوانی موازی دارد، fromNodeId را روی گره والد (یکی از گام‌های قبلی) بگذار و edgeKind را 'branch'، 'error'، 'parallel' یا 'return' بگذار. فیلد edgeLabel باید یک عبارت فعلی فارسی کوتاه باشد (هرگز 'calls' ننویس). layerKind را از (ui, api, validation, logic, db, cache, external) و ioHint را کوتاه به شکل «ورودی ← خروجی» بنویس.",
     hasRealFiles
-      ? "۳. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام، ۴ تا ۷ خط کلیدی از کد واقعی در codeSnippet بگذار (با startLine و endLine دقیقاً منطبق با شماره خطوط فایل) و در lineExplanations برای ۳ تا ۵ خط کلیدی آن، هر خط را در ۱ تا ۲ جمله فارسی دقیق (چه کاری + چرا) توضیح بده."
-      : "۳. بدون سورس‌کد واقعی (پیش‌نمایش گراف): یک قطعه کد خوانای ۴ تا ۶ خطی بازسازی‌شده تولید کن (خط اول کامنت بازسازی) و برای ۳ خط کلیدی آن توضیح چه کاری + چرا بنویس.",
-    "۴. برای narration هر گام ۲ تا ۴ جمله فارسی روان (بدون مارک‌داون/بکتیک) و برای fullAudioScript یک جمع‌بندی داستانی ۴ تا ۶ جمله‌ای پیوسته بنویس.",
+      ? "۵. فایل‌های واقعی کد با شماره خط در ادامه آمده‌اند. در هر گام ۵ تا ۹ خط کلیدی از کد واقعی را در codeSnippet بگذار (startLine و endLine دقیقاً مطابق شماره خطوط فایل). در lineExplanations برای ۴ تا ۶ خط کلیدی، علاوه بر explanation (دقیقاً چه کاری انجام می‌دهد)، فیلد why (چرا این خط لازم است) و role (یکی از guard, validation, transform, call, state, io, error, return) را پر کن."
+      : "۵. بدون سورس‌کد واقعی (پیش‌نمایش گراف): یک قطعه کد خوانای ۵ تا ۷ خطی بازسازی‌شده تولید کن (خط اول کامنت بازسازی) و برای ۳ تا ۵ خط کلیدی، فیلدهای explanation، why و role را دقیق پر کن.",
+    "۶. روایت صوتی: برای narration هر گام ۳ تا ۵ جمله فارسی روان و مربی‌گونه (بدون مارک‌داون و بکتیک) بنویس که هم «چرایی» و هم «تأثیر واقعی روی داده» را توضیح دهد، و برای fullAudioScript یک داستان پیوسته ۵ تا ۷ جمله‌ای از نیاز کاربر تا نتیجه نهایی بنویس.",
     "",
     "گره‌های زیرگراف:",
     JSON.stringify(compactNodes),

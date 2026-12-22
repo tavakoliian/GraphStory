@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -11,9 +11,16 @@ import {
   ArrowDownLeft,
   Cpu,
   CheckCircle2,
+  HelpCircle,
+  AlertTriangle,
+  FlaskConical,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type { FeatureWalkthrough, VoiceOption, WalkthroughPhase } from '../types/graphify';
 import type { AiProviderId } from '../utils/aiProviderSettings';
+import { getLineRoleLabel } from '../utils/explanationQuality';
 import { getVoiceChoicesForProvider } from '../utils/voiceOptions';
 
 interface SynchronizedCodePanelProps {
@@ -76,6 +83,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 }) => {
   const step = walkthrough.steps[activeStepIndex];
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const [showMentorGuide, setShowMentorGuide] = useState(true);
 
   useEffect(() => {
     if (activeLineNumber !== null && lineRefs.current[activeLineNumber]) {
@@ -94,6 +102,12 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   const snippetLines = step.codeSnippet.split(/\r?\n/);
   const explanationMap = new Map(
     step.lineExplanations.map((le) => [le.lineNumber, le])
+  );
+  const hasMentorDetails = Boolean(
+    step.whyItExists ||
+      step.ifRemovedOrFails ||
+      step.concreteExample ||
+      (step.glossary && step.glossary.length > 0)
   );
 
   return (
@@ -171,6 +185,86 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
           })}
         </div>
 
+        {/* Beginner Mentor Guide: Why it exists, failure impact, concrete example, glossary */}
+        {hasMentorDetails && (
+          <div className="bg-slate-50/70 dark:bg-slate-900/80 border-b border-slate-100 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowMentorGuide((v) => !v)}
+              aria-expanded={showMentorGuide}
+              className="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <HelpCircle className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                <span>درک سریع و چرایی این گام</span>
+              </span>
+              {showMentorGuide ? (
+                <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              )}
+            </button>
+
+            {showMentorGuide && (
+              <div
+                data-testid="step-mentor-guide"
+                className="px-4 pb-4 space-y-2.5 text-[12.5px] leading-6"
+              >
+                {step.whyItExists && (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
+                      <HelpCircle className="w-3.5 h-3.5" />
+                      <span>چرا این بخش وجود دارد؟</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.whyItExists}</p>
+                  </div>
+                )}
+
+                {step.ifRemovedOrFails && (
+                  <div className="bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>اگر این کد نباشد یا خطا بدهد؟</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.ifRemovedOrFails}</p>
+                  </div>
+                )}
+
+                {step.concreteExample && (
+                  <div className="bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      <span>مثال عینی داده</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.concreteExample}</p>
+                  </div>
+                )}
+
+                {step.glossary && step.glossary.length > 0 && (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5 space-y-2">
+                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                      <BookOpen className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                      <span>واژه‌نامه ساده این گام</span>
+                    </div>
+                    <dl className="space-y-1.5">
+                      {step.glossary.map((g, gIdx) => (
+                        <div key={`${g.term}-${gIdx}`} className="text-[12px] leading-5">
+                          <dt className="inline font-semibold text-slate-900 dark:text-slate-100 ml-1.5">
+                            {g.term}:
+                          </dt>
+                          <dd className="inline text-slate-600 dark:text-slate-300">
+                            {g.meaning}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Line-by-line Persian Explanations */}
         <div className="p-4 space-y-3 bg-white dark:bg-slate-900">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -190,31 +284,50 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
           <div className="space-y-2.5">
             {step.lineExplanations.map((item) => {
               const isSelected = activeLineNumber === item.lineNumber;
+              const roleLabel = getLineRoleLabel(item.role);
               return (
                 <button
                   key={item.lineNumber}
                   type="button"
                   onClick={() => onSelectLine(item.lineNumber)}
-                  className={`w-full text-right rounded-lg border px-3.5 py-3 transition-colors cursor-pointer space-y-1.5 ${
+                  className={`w-full text-right rounded-lg border px-3.5 py-3 transition-colors cursor-pointer space-y-2 ${
                     isSelected
                       ? 'border-sky-300 dark:border-sky-500/60 bg-sky-50/70 dark:bg-sky-950/50'
                       : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400 shrink-0">
-                      خط {item.lineNumber}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
+                        خط {item.lineNumber}
+                      </span>
+                      {roleLabel && (
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200">
+                          {roleLabel}
+                        </span>
+                      )}
+                    </div>
                     <code
                       dir="ltr"
-                      className="font-mono text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-900/70 px-1.5 py-0.5 rounded truncate max-w-[78%]"
+                      className="font-mono text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-900/70 px-1.5 py-0.5 rounded truncate max-w-[70%]"
                     >
                       {item.codeLine.trim()}
                     </code>
                   </div>
-                  <p className="text-[13px] text-slate-800 dark:text-slate-200 leading-7">
+                  <p className="text-[13px] text-slate-800 dark:text-slate-100 leading-7">
+                    <span className="font-semibold text-slate-900 dark:text-white ml-1">
+                      چه می‌کند:
+                    </span>
                     {item.explanation}
                   </p>
+                  {item.why && (
+                    <p className="text-[12.5px] text-slate-600 dark:text-slate-300 leading-6 pt-1.5 border-t border-slate-200/70 dark:border-slate-700/60">
+                      <span className="font-semibold text-amber-800 dark:text-amber-300 ml-1">
+                        چرا لازم است:
+                      </span>
+                      {item.why}
+                    </p>
+                  )}
                 </button>
               );
             })}

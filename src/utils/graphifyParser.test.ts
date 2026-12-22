@@ -127,3 +127,132 @@ test('buildProjectDigestForAI deprioritizes test/generated noise files and caps 
   assert.ok(digest.communities.every((c) => c.sampleNodes.length <= 6));
   assert.ok(JSON.stringify(digest).length <= 16_000);
 });
+
+test('buildProjectDigestForAI uses stratified sampling so peripheral domains and openapi.json survive god files', () => {
+  const nodes = [
+    ...Array.from({ length: 50 }, (_, i) => ({
+      id: `core_${i}`,
+      label: `coreFn_${i}`,
+      source_file: `src/core/service_${i}.ts`,
+      community: 0,
+      degree: 120 - i,
+    })),
+    {
+      id: 'bill_wh',
+      label: 'handleWebhook',
+      source_file: 'src/billing/webhooks/stripe.ts',
+      community: 1,
+      degree: 2,
+    },
+    {
+      id: 'cron_job',
+      label: 'runCleanup',
+      source_file: 'src/cleanup/jobs/nightly.ts',
+      community: 2,
+      degree: 2,
+    },
+    {
+      id: 'openapi_spec',
+      label: 'openapi',
+      source_file: 'api/openapi.json',
+      community: 3,
+      degree: 1,
+    },
+    {
+      id: 'locale_fa',
+      label: 'faLocale',
+      source_file: 'src/locales/fa.json',
+      community: 4,
+      degree: 50,
+    },
+  ];
+
+  const digest = buildProjectDigestForAI(
+    {
+      nodes,
+      edges: [],
+      legend: [],
+      report: {
+        projectName: 'enterprise',
+        date: '2026-12-21',
+        summaryLines: [],
+        godNodes: [],
+        communities: [],
+        surprisingConnections: [],
+        rawMarkdown: '',
+      },
+    },
+    nodes.map((n) => n.source_file),
+    'low'
+  );
+
+  const files = digest.rankedFiles.map((f) => f.file);
+  assert.ok(files.includes('src/billing/webhooks/stripe.ts'), 'billing webhook must not be starved');
+  assert.ok(files.includes('src/cleanup/jobs/nightly.ts'), 'cron job must not be starved');
+  assert.ok(files.includes('api/openapi.json'), 'meaningful openapi.json must be retained');
+  assert.ok(!files.includes('src/locales/fa.json'), 'locale json must stay excluded');
+  assert.ok((digest.featureSeeds?.length ?? 0) >= 3);
+  assert.equal(digest.coverageStats?.representedCommunities, 4);
+});
+
+test('extractFeatureSubgraph skips contains edges in BFS and prioritizes downstream execution chain', () => {
+  const nodes = [
+    { id: 'entry', label: 'postOrder', source_file: 'src/routes/orders.ts', community: 0, degree: 5 },
+    // Many structural `contains` children that used to eat the BFS budget
+    ...Array.from({ length: 30 }, (_, i) => ({
+      id: `child_${i}`,
+      label: `helperConst_${i}`,
+      source_file: `src/routes/helpers_${i}.ts`,
+      community: 0,
+      degree: 1,
+    })),
+    // Real 3-hop downstream execution chain: entry -> service -> repo -> db
+    { id: 'svc', label: 'createOrder', source_file: 'src/services/order.ts', community: 0, degree: 4 },
+    { id: 'repo', label: 'saveOrder', source_file: 'src/repos/order.ts', community: 0, degree: 3 },
+    { id: 'db', label: 'insertRow', source_file: 'src/db/client.ts', community: 0, degree: 2 },
+  ];
+  const edges = [
+    ...Array.from({ length: 30 }, (_, i) => ({
+      from: 'entry',
+      to: `child_${i}`,
+      label: 'contains',
+    })),
+    { from: 'entry', to: 'svc', label: 'calls' },
+    { from: 'svc', to: 'repo', label: 'calls' },
+    { from: 'repo', to: 'db', label: 'calls' },
+  ];
+
+  const sub = extractFeatureSubgraph(
+    {
+      nodes,
+      edges,
+      legend: [],
+      report: {
+        projectName: 'shop',
+        date: '2026-12-21',
+        summaryLines: [],
+        godNodes: [],
+        communities: [],
+        surprisingConnections: [],
+        rawMarkdown: '',
+      },
+    },
+    {
+      id: 'orders',
+      title: 'ثبت سفارش',
+      summary: 'ایجاد سفارش',
+      category: 'سفارش‌ها',
+      entryNodeId: 'entry',
+      entryFile: 'src/routes/orders.ts',
+      involvedNodeIds: ['entry'],
+      involvedFiles: [],
+      outcomeSummary: 'سفارش ذخیره شد',
+    }
+  );
+
+  const ids = new Set(sub.nodes.map((n) => n.id));
+  assert.ok(ids.has('svc'), 'service node must be reached');
+  assert.ok(ids.has('repo'), 'repo node must be reached');
+  assert.ok(ids.has('db'), 'db node at depth 3 must be reached without contains noise blocking it');
+  assert.ok(!ids.has('child_0'), 'contains-only helper child must not eat BFS budget');
+});

@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { LoadedProjectBundle, ProjectAnalysisResponse, VoiceOption } from './types/graphify';
+import type {
+  LoadedProjectBundle,
+  ProjectAnalysisResponse,
+  ProjectFeature,
+  VoiceOption,
+} from './types/graphify';
 import { buildProjectDigestForAI } from './utils/graphifyParser';
+import { mergeDiscoveredFeatures } from './utils/featureDiscovery';
 import {
   buildBundleFromStagedProject,
   stageProjectFromDataTransfer,
@@ -256,6 +262,29 @@ export default function App() {
     setErrorMessage(null);
   };
 
+  const handleAppendFeatures = (incoming: ProjectFeature[]): number => {
+    if (!analysis || !bundle || incoming.length === 0) return 0;
+    const { merged, addedCount } = mergeDiscoveredFeatures(analysis.features, incoming);
+    if (addedCount === 0) return 0;
+    const updatedAnalysis: ProjectAnalysisResponse = {
+      ...analysis,
+      features: merged,
+    };
+    setAnalysis(updatedAnalysis);
+    if (bundle.cacheFingerprint) {
+      const analysisCacheKey = buildAnalysisCacheKey({
+        fingerprint: bundle.cacheFingerprint,
+        provider: activeProviderConfig.provider,
+        baseUrl: activeProviderConfig.baseUrl,
+        model: activeProviderConfig.model,
+        reasoningLevel,
+        hasSourceCode: bundle.hasSourceCode,
+      });
+      void setCachedProjectAnalysis(analysisCacheKey, updatedAnalysis);
+    }
+    return addedCount;
+  };
+
   const handleFolderInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -333,6 +362,7 @@ export default function App() {
           isDark={theme === 'dark'}
           onChangeVoice={setVoice}
           onOpenOverviewStory={() => setActiveTab('overview')}
+          onAppendFeatures={handleAppendFeatures}
         />
       )}
 
