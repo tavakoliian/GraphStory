@@ -11,10 +11,26 @@ import {
   type UploadProgressState,
 } from './uploadProgress';
 
+const NETWORK_PROBE_TIMEOUT_MS = 3_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = NETWORK_PROBE_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function measureDownloadSpeedBps(): Promise<number> {
   try {
     const start = performance.now();
-    const res = await fetch('/api/network-probe', { cache: 'no-store' });
+    const res = await fetchWithTimeout('/api/network-probe', { cache: 'no-store' });
     if (!res.ok) return 0;
     const buffer = await res.arrayBuffer();
     const elapsedMs = performance.now() - start;
@@ -32,7 +48,7 @@ export async function measureUploadSpeedBps(): Promise<number> {
   try {
     const probeBytes = new Uint8Array(16 * 1024);
     const start = performance.now();
-    const res = await fetch('/api/network-probe', {
+    const res = await fetchWithTimeout('/api/network-probe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: probeBytes,
@@ -62,9 +78,18 @@ const POLL_INTERVAL_MS = 1_000;
 const MAX_POLL_DURATION_MS = 8 * 60 * 1_000; // 8 minutes safely across multi-chunk monorepos
 const MAX_CONSECUTIVE_POLL_ERRORS = 6;
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -148,7 +173,7 @@ async function pollAnalysisJob(params: {
       }
     }
 
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(POLL_INTERVAL_MS, signal);
   }
 
   void fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(
@@ -171,9 +196,6 @@ export async function uploadProjectDigestWithProgress(
   onAiProgress: (next: AiAnalysisProgressState) => void,
   signal?: AbortSignal
 ): Promise<ProjectAnalysisResponse> {
-  const payloadString = JSON.stringify(payloadObject);
-  const encoded = await maybeCompressJsonPayload(payloadString);
-  const payloadTotalBytes = encoded.byteLength;
   const providerLabel =
     payloadObject.providerConfig?.provider === 'openai'
       ? 'OpenAI'
@@ -181,14 +203,16 @@ export async function uploadProjectDigestWithProgress(
         ? 'Anthropic'
         : 'جمینای';
 
+  // Immediately leave the 'reading' (30%) stage before serialization/compression
+  // so large project digests never appear stuck on file reading.
   let currentState: UploadProgressState = {
     ...initialState,
     stage: 'uploading',
     percent: 30,
     uploadPercent: 0,
     uploadedBytes: 0,
-    totalUploadBytes: payloadTotalBytes,
-    remainingUploadBytes: payloadTotalBytes,
+    totalUploadBytes: 0,
+    remainingUploadBytes: 0,
     etaSeconds: null,
   };
   onUploadProgress(currentState);
@@ -197,6 +221,25 @@ export async function uploadProjectDigestWithProgress(
     currentState = { ...currentState, ...patch };
     onUploadProgress(currentState);
   };
+
+  if (signal?.aborted) {
+    emitUpload({ stage: 'error' });
+    throw new Error('فرایند آپلود لغو شد.');
+  }
+
+  const payloadString = JSON.stringify(payloadObject);
+  const encoded = await maybeCompressJsonPayload(payloadString);
+  const payloadTotalBytes = encoded.byteLength;
+
+  if (signal?.aborted) {
+    emitUpload({ stage: 'error' });
+    throw new Error('فرایند آپلود لغو شد.');
+  }
+
+  emitUpload({
+    totalUploadBytes: payloadTotalBytes,
+    remainingUploadBytes: payloadTotalBytes,
+  });
 
   const jobInit = await new Promise<JobStatusPayload>((resolve, reject) => {
     const xhr = new XMLHttpRequest();

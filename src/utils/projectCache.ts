@@ -103,13 +103,34 @@ function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
 }
 
+const IDB_OPEN_TIMEOUT_MS = 2_000;
+const IDB_READ_TIMEOUT_MS = 2_000;
+const IDB_WRITE_TIMEOUT_MS = 4_000;
+const ACCESS_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(fallback);
+      }
+    );
+  });
+}
+
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openCacheDb(): Promise<IDBDatabase | null> {
   if (!hasIndexedDb()) return Promise.resolve(null);
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+  const openAttempt = new Promise<IDBDatabase | null>((resolve) => {
     try {
       const req = indexedDB.open(CACHE_DB_NAME, CACHE_DB_VERSION);
       req.onupgradeneeded = () => {
@@ -128,50 +149,97 @@ function openCacheDb(): Promise<IDBDatabase | null> {
         resolve(db);
       };
       req.onerror = () => {
+        dbPromise = null;
         resolve(null);
       };
       req.onblocked = () => {
+        dbPromise = null;
         resolve(null);
       };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
 
+  dbPromise = raceWithTimeout(openAttempt, IDB_OPEN_TIMEOUT_MS, null).then((db) => {
+    if (!db) {
+      dbPromise = null;
+    }
+    return db;
+  });
+
   return dbPromise;
+}
+
+function touchEntryAccess(db: IDBDatabase, key: string, now: number): void {
+  try {
+    const tx = db.transaction(CACHE_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(CACHE_STORE_NAME);
+    const getReq = store.get(key);
+    getReq.onsuccess = () => {
+      const existing = getReq.result as CacheRecord<unknown> | undefined;
+      if (existing) {
+        existing.lastAccessedAt = now;
+        store.put(existing);
+      }
+    };
+    tx.onerror = () => {};
+    tx.onabort = () => {};
+  } catch {
+    // Non-critical metadata update
+  }
 }
 
 async function readEntry<T>(key: string): Promise<T | null> {
   const db = await openCacheDb();
   if (!db) return null;
 
-  return new Promise<T | null>((resolve) => {
+  const readAttempt = new Promise<T | null>((resolve) => {
+    let settled = false;
+    const finish = (value: T | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
     try {
-      const tx = db.transaction(CACHE_STORE_NAME, 'readwrite');
+      // Use readonly transaction so cache reads never stall behind concurrent background writes
+      const tx = db.transaction(CACHE_STORE_NAME, 'readonly');
       const store = tx.objectStore(CACHE_STORE_NAME);
       const getReq = store.get(key);
 
       getReq.onsuccess = () => {
         const record = getReq.result as CacheRecord<T> | undefined;
         if (!record) {
-          resolve(null);
+          finish(null);
           return;
         }
         const now = Date.now();
         if (now - record.createdAt > CACHE_TTL_MS) {
-          store.delete(key);
-          resolve(null);
+          try {
+            const delTx = db.transaction(CACHE_STORE_NAME, 'readwrite');
+            delTx.objectStore(CACHE_STORE_NAME).delete(key);
+          } catch {
+            // Ignore cleanup failure
+          }
+          finish(null);
           return;
         }
-        record.lastAccessedAt = now;
-        store.put(record);
-        resolve(record.value);
+        if (now - record.lastAccessedAt > ACCESS_TOUCH_INTERVAL_MS) {
+          touchEntryAccess(db, key, now);
+        }
+        finish(record.value);
       };
-      getReq.onerror = () => resolve(null);
+      getReq.onerror = () => finish(null);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
+
+  return raceWithTimeout(readAttempt, IDB_READ_TIMEOUT_MS, null);
 }
 
 async function pruneIfNeeded(store: IDBObjectStore): Promise<void> {
@@ -204,7 +272,14 @@ async function writeEntry<T>(
   const db = await openCacheDb();
   if (!db) return;
 
-  await new Promise<void>((resolve) => {
+  const writeAttempt = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
     try {
       const now = Date.now();
       const tx = db.transaction(CACHE_STORE_NAME, 'readwrite');
@@ -218,13 +293,15 @@ async function writeEntry<T>(
       };
       store.put(record);
       pruneIfNeeded(store);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.oncomplete = () => finish();
+      tx.onerror = () => finish();
+      tx.onabort = () => finish();
     } catch {
-      resolve();
+      finish();
     }
   });
+
+  await raceWithTimeout(writeAttempt, IDB_WRITE_TIMEOUT_MS, undefined);
 }
 
 export function getCachedParsedGraph(fingerprint: string): Promise<ParsedGraph | null> {

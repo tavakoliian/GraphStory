@@ -31,6 +31,8 @@ function rejectAllPending(err: Error): void {
   pendingRequests.clear();
 }
 
+const WORKER_PARSE_TIMEOUT_MS = 30_000;
+
 function getOrCreateWorker(): Worker | null {
   if (workerDisabled || typeof Worker === 'undefined') {
     return null;
@@ -53,12 +55,14 @@ function getOrCreateWorker(): Worker | null {
         pending.reject(new Error(msg.error));
       }
     };
-    worker.onerror = () => {
+    const disableWorker = () => {
       workerDisabled = true;
       sharedWorker = null;
       worker.terminate();
       rejectAllPending(new Error('WORKER_UNAVAILABLE'));
     };
+    worker.onerror = disableWorker;
+    worker.onmessageerror = disableWorker;
     sharedWorker = worker;
     return worker;
   } catch {
@@ -101,10 +105,26 @@ export async function parseGraphifyInWorkerOrFallback(
 
   try {
     return await new Promise<ParsedGraph>((resolve, reject) => {
-      pendingRequests.set(requestId, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (!pendingRequests.has(requestId)) return;
+        pendingRequests.delete(requestId);
+        reject(new Error('WORKER_UNAVAILABLE'));
+      }, WORKER_PARSE_TIMEOUT_MS);
+
+      pendingRequests.set(requestId, {
+        resolve: (graph) => {
+          clearTimeout(timer);
+          resolve(graph);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       try {
         worker.postMessage(payload);
       } catch (postErr) {
+        clearTimeout(timer);
         pendingRequests.delete(requestId);
         reject(postErr instanceof Error ? postErr : new Error(String(postErr)));
       }

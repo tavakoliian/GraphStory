@@ -124,7 +124,7 @@ export default function App() {
     const currentStaged = stagedProject;
     const currentExcluded = new Set(excludedPaths);
     const selectedLevel = reasoningLevel;
-    let pipelineFailed = false;
+    let pipelineActive = true;
     setIsLoading(true);
     setErrorMessage(null);
     setAiProgress(INITIAL_AI_PROGRESS);
@@ -137,22 +137,22 @@ export default function App() {
     };
     setUploadProgress(latestState);
 
-    const networkProbePromise = Promise.all([
+    void Promise.all([
       measureDownloadSpeedBps(),
       measureUploadSpeedBps(),
     ]).then(([dlSpeed, upSpeed]) => {
-      if (pipelineFailed) {
-        return { dlSpeed, upSpeed };
-      }
-      if (dlSpeed > 0 || upSpeed > 0) {
+      if (!pipelineActive) return;
+      if (latestState.stage !== 'reading' && latestState.stage !== 'uploading') return;
+      const nextDl = latestState.downloadSpeedBps > 0 ? latestState.downloadSpeedBps : dlSpeed;
+      const nextUp = latestState.uploadSpeedBps > 0 ? latestState.uploadSpeedBps : upSpeed;
+      if (nextDl !== latestState.downloadSpeedBps || nextUp !== latestState.uploadSpeedBps) {
         latestState = {
           ...latestState,
-          downloadSpeedBps: dlSpeed > 0 ? dlSpeed : latestState.downloadSpeedBps,
-          uploadSpeedBps: upSpeed > 0 ? upSpeed : latestState.uploadSpeedBps,
+          downloadSpeedBps: nextDl,
+          uploadSpeedBps: nextUp,
         };
         setUploadProgress(latestState);
       }
-      return { dlSpeed, upSpeed };
     });
 
     try {
@@ -170,14 +170,6 @@ export default function App() {
           setUploadProgress(latestState);
         }
       );
-
-      const { dlSpeed, upSpeed } = await networkProbePromise;
-      if (dlSpeed > 0 && latestState.downloadSpeedBps === 0) {
-        latestState = { ...latestState, downloadSpeedBps: dlSpeed };
-      }
-      if (upSpeed > 0 && latestState.uploadSpeedBps === 0) {
-        latestState = { ...latestState, uploadSpeedBps: upSpeed };
-      }
 
       const analysisCacheKey = loaded.cacheFingerprint
         ? buildAnalysisCacheKey({
@@ -239,12 +231,13 @@ export default function App() {
       setExcludedPaths(new Set());
       setActiveTab('overview');
     } catch (err) {
-      pipelineFailed = true;
+      pipelineActive = false;
       latestState = { ...latestState, stage: 'error' };
       setUploadProgress(latestState);
       setErrorMessage(err instanceof Error ? err.message : 'خطا در خواندن یا تحلیل پوشه پروژه');
       setActiveTab('opener');
     } finally {
+      pipelineActive = false;
       analysisAbortRef.current = null;
       pipelineRunningRef.current = false;
       setIsLoading(false);
