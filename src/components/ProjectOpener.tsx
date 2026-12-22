@@ -32,7 +32,7 @@ import {
 import type { StagedProjectFolder } from '../utils/projectFolderReader';
 import { ProjectFileTreeSelector } from './ProjectFileTreeSelector';
 
-const GRAFIFILE_INSTALL_GUIDE = `# 1) Install Graphify — note the package name is graphifyy (with two "y"s)
+const GRAPHIFY_INSTALL_GUIDE = `# 1) Install Graphify — note the package name is graphifyy (with two "y"s)
 uv tool install graphifyy
 
 # 2) Navigate into your project directory
@@ -104,7 +104,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
 
   const handleCopyGuide = async () => {
     try {
-      await navigator.clipboard.writeText(GRAFIFILE_INSTALL_GUIDE);
+      await navigator.clipboard.writeText(GRAPHIFY_INSTALL_GUIDE);
       setCopiedGuide(true);
       window.setTimeout(() => setCopiedGuide(false), 1800);
     } catch {
@@ -212,7 +212,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
 
           <button
             type="button"
-            data-testid="open-grafifile-guide-button"
+            data-testid="open-graphify-guide-button"
             onClick={() => {
               setCopiedGuide(false);
               setIsGuideOpen(true);
@@ -220,7 +220,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
             className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/90 dark:bg-slate-900/80 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 text-amber-950 dark:text-amber-100 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
           >
             <Terminal className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
-            <span>راهنمای نصب GrafiFile</span>
+            <span>راهنمای نصب Graphify</span>
           </button>
         </section>
 
@@ -624,7 +624,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
         )}
       </div>
 
-      {/* GrafiFile Install Guide Modal */}
+      {/* Graphify Install Guide Modal */}
       {isGuideOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
@@ -635,8 +635,8 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
           <div
             role="dialog"
             aria-modal="true"
-            aria-labelledby="grafifile-guide-title"
-            data-testid="grafifile-guide-modal"
+            aria-labelledby="graphify-guide-title"
+            data-testid="graphify-guide-modal"
             className="w-full max-w-3xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
           >
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
@@ -644,13 +644,13 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                 <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
                   <Terminal className="w-4 h-4" />
                 </div>
-                <h2 id="grafifile-guide-title" className="text-sm sm:text-base font-bold truncate">
-                  راهنمای نصب GrafiFile
+                <h2 id="graphify-guide-title" className="text-sm sm:text-base font-bold truncate">
+                  راهنمای نصب Graphify
                 </h2>
               </div>
               <button
                 type="button"
-                data-testid="grafifile-guide-close-icon"
+                data-testid="graphify-guide-close-icon"
                 onClick={() => setIsGuideOpen(false)}
                 aria-label="بستن راهنمای نصب"
                 className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
@@ -687,14 +687,14 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                 dir="ltr"
                 className="text-left font-mono text-xs leading-6 rounded-xl bg-slate-950 text-slate-100 border border-slate-800 p-4 overflow-x-auto select-all whitespace-pre"
               >
-                <code>{GRAFIFILE_INSTALL_GUIDE}</code>
+                <code>{GRAPHIFY_INSTALL_GUIDE}</code>
               </pre>
             </div>
 
             <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end bg-slate-50/70 dark:bg-slate-900/70">
               <button
                 type="button"
-                data-testid="grafifile-guide-close-button"
+                data-testid="graphify-guide-close-button"
                 onClick={() => setIsGuideOpen(false)}
                 className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 text-xs font-semibold transition-colors cursor-pointer"
               >
