@@ -66,11 +66,11 @@ export const CONTEXT_NODE_W = 188;
 export const CONTEXT_NODE_H = 54;
 
 const COL_GAP = 334;
-const ROW_GAP = 212;
-const CONTEXT_TRACK_OFFSET_Y = 152;
+const ROW_GAP = 200;
+const CONTEXT_TRACK_OFFSET_Y = 122;
 const CONTEXT_MIN_DX = 210;
-const PAD_X = 68;
-const PAD_Y = 58;
+const PAD_X = 48;
+const PAD_Y = 34;
 
 const HAS_PERSIAN_RE = /[\u0600-\u06FF]/;
 
@@ -507,7 +507,7 @@ export function computeWalkthroughFlowLayout(
       spineEdges: [],
       contextEdges: [],
       width: 820,
-      height: 460,
+      height: 240,
       colsPerRow,
       totalRows,
       hasBranching,
@@ -529,7 +529,7 @@ export function computeWalkthroughFlowLayout(
   const rawWidth = maxX - minX + PAD_X * 2;
   const rawHeight = maxY - minY + PAD_Y * 2;
   const width = Math.max(820, rawWidth);
-  const height = Math.max(460, rawHeight);
+  const height = Math.max(240, rawHeight);
 
   const extraX = (width - rawWidth) / 2;
   const extraY = (height - rawHeight) / 2;

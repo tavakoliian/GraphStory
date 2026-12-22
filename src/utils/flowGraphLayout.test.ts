@@ -64,6 +64,8 @@ test('computeWalkthroughFlowLayout orders <=4 steps on a single RTL straight row
   assert.ok(primaries[1].x > primaries[2].x);
   assert.ok(primaries[2].x > primaries[3].x);
   assert.equal(new Set(primaries.map((p) => p.y)).size, 1);
+  // Tight height without excess empty space underneath
+  assert.ok(layout.height <= 260, `Expected compact single-row height <= 260, got ${layout.height}`);
 });
 
 test('computeWalkthroughFlowLayout creates serpentine S-flow for 6 steps with duplicate nodeIds preserved and zero overlaps', () => {

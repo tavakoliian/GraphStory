@@ -42,6 +42,7 @@ import {
   type FeatureAnalysisProgressState,
 } from '../utils/uploadProgress';
 import { AnimatedFlowGraph } from './AnimatedFlowGraph';
+import { WalkthroughPlaybackBar } from './WalkthroughPlaybackBar';
 import { SynchronizedCodePanel } from './SynchronizedCodePanel';
 
 function hashNarration(input: string): string {
@@ -663,10 +664,11 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
   return (
     <div className="min-h-[calc(100vh-4rem)] flex flex-col lg:flex-row bg-slate-50 dark:bg-slate-950">
-      {/* Sidebar: Feature List */}
-      <aside className="w-full lg:w-[21rem] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-l border-slate-200 dark:border-slate-800 flex flex-col">
+      {/* Sidebar: Feature List (fills full column height before scrolling on desktop) */}
+      <aside className="w-full lg:w-[21rem] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-l border-slate-200 dark:border-slate-800 flex flex-col lg:relative lg:min-h-[calc(100vh-4rem)]">
+        <div className="flex flex-col lg:absolute lg:inset-0">
         {/* Project brief & quick link to overview story */}
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="shrink-0 p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
@@ -707,7 +709,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         </div>
 
         {/* Search & Category Filter */}
-        <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+        <div className="shrink-0 p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -721,7 +723,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           </div>
 
           {categories.length > 2 && (
-            <div className="flex items-center gap-1 overflow-x-auto pb-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               {categories.map((cat) => (
                 <button
                   key={cat}
@@ -741,7 +743,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         </div>
 
         {/* Feature List */}
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 max-h-72 lg:max-h-[calc(100vh-17rem)]">
+        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 max-h-72 lg:max-h-none">
           {filteredFeatures.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
               قابلیتی با این عبارت پیدا نشد.
@@ -799,7 +801,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
         {/* Discover More Features Footer */}
         {onAppendFeatures && (
-          <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 bg-slate-50/60 dark:bg-slate-900">
+          <div className="shrink-0 p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 bg-slate-50/60 dark:bg-slate-900">
             <button
               type="button"
               onClick={handleDiscoverMoreFeatures}
@@ -822,6 +824,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             )}
           </div>
         )}
+        </div>
       </aside>
 
       {/* Main Dual Stage */}
@@ -1193,38 +1196,39 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
               </div>
             </section>
 
-            {/* Dual Stage: Animated Graph + Synchronized Code & Line-by-Line Explanation */}
-            <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-              <div className="xl:col-span-7 min-h-[520px] xl:h-[min(700px,calc(100vh-10rem))] xl:sticky xl:top-20">
-                <AnimatedFlowGraph
-                  walkthrough={activeWalkthrough}
-                  activeStepIndex={activeStepIndex}
-                  isPlaying={isPlaying}
-                  isDark={isDark}
-                  onSelectStep={handleSelectStep}
-                />
-              </div>
+            {/* Vertical Flow Stage: Diagram -> Centered Playback Controls -> Source Code */}
+            <div className="flex flex-col gap-4 w-full min-w-0">
+              <AnimatedFlowGraph
+                walkthrough={activeWalkthrough}
+                activeStepIndex={activeStepIndex}
+                isPlaying={isPlaying}
+                isDark={isDark}
+                onSelectStep={handleSelectStep}
+              />
 
-              <div className="xl:col-span-5 min-h-[460px]">
-                <SynchronizedCodePanel
-                  walkthrough={activeWalkthrough}
-                  hasRealSourceCode={bundle.hasSourceCode}
-                  activeStepIndex={activeStepIndex}
-                  activeLineNumber={activeLineNumber}
-                  isPlaying={isPlaying}
-                  isLoadingAudio={isLoadingAudio}
-                  autoAdvance={autoAdvance}
-                  voice={resolveVoiceForProvider(voice, providerConfig.provider)}
-                  provider={providerConfig.provider}
-                  audioError={audioError}
-                  onSelectStep={handleSelectStep}
-                  onSelectLine={(lineNum) => setActiveLineNumber(lineNum)}
-                  onTogglePlay={handleTogglePlay}
-                  onReplayStep={() => playStepNarration(activeStepIndex)}
-                  onToggleAutoAdvance={() => setAutoAdvance((v) => !v)}
-                  onChangeVoice={onChangeVoice}
-                />
-              </div>
+              <WalkthroughPlaybackBar
+                activeStepIndex={activeStepIndex}
+                totalSteps={activeWalkthrough.steps.length}
+                isPlaying={isPlaying}
+                isLoadingAudio={isLoadingAudio}
+                autoAdvance={autoAdvance}
+                voice={resolveVoiceForProvider(voice, providerConfig.provider)}
+                provider={providerConfig.provider}
+                audioError={audioError}
+                onSelectStep={handleSelectStep}
+                onTogglePlay={handleTogglePlay}
+                onReplayStep={() => playStepNarration(activeStepIndex)}
+                onToggleAutoAdvance={() => setAutoAdvance((v) => !v)}
+                onChangeVoice={onChangeVoice}
+              />
+
+              <SynchronizedCodePanel
+                walkthrough={activeWalkthrough}
+                hasRealSourceCode={bundle.hasSourceCode}
+                activeStepIndex={activeStepIndex}
+                activeLineNumber={activeLineNumber}
+                onSelectLine={(lineNum) => setActiveLineNumber(lineNum)}
+              />
             </div>
           </>
         ) : null}

@@ -350,7 +350,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
   return (
     <div
       data-testid="animated-flow-graph"
-      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col overflow-hidden h-full min-h-[500px]"
+      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col overflow-hidden w-full"
     >
       {/* Canvas Header */}
       <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-800/60">
@@ -460,7 +460,8 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
       <div
         ref={viewportRef}
         dir="ltr"
-        className="relative flex-1 bg-slate-50/40 dark:bg-slate-950 overflow-hidden select-none min-h-[380px]"
+        className="relative w-full bg-slate-50/40 dark:bg-slate-950 overflow-hidden select-none max-h-[min(560px,62vh)]"
+        style={{ aspectRatio: `${layout.width} / ${layout.height}` }}
       >
         <svg
           viewBox={`0 0 ${layout.width} ${layout.height}`}
@@ -468,7 +469,7 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
-          className="w-full h-full cursor-grab active:cursor-grabbing"
+          className="w-full h-full block cursor-grab active:cursor-grabbing"
           aria-label={`دیاگرام جریان ${walkthrough.featureTitle}`}
         >
           <defs>
