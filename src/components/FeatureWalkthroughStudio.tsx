@@ -369,13 +369,21 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             consecutivePollErrors = 0;
 
             if (jobData.progress && !cancelled) {
-              setFeatureProgress((prev) => ({
-                ...(prev ?? INITIAL_FEATURE_PROGRESS),
-                ...jobData.progress,
-                discoveredStepTitles: Array.isArray(jobData.progress?.discoveredStepTitles)
-                  ? jobData.progress.discoveredStepTitles
-                  : prev?.discoveredStepTitles ?? [],
-              }));
+              setFeatureProgress((prev) => {
+                const base = prev ?? INITIAL_FEATURE_PROGRESS;
+                const nextPercent = Math.max(
+                  base.percent ?? 0,
+                  typeof jobData.progress?.percent === 'number' ? jobData.progress.percent : 0
+                );
+                return {
+                  ...base,
+                  ...jobData.progress,
+                  percent: nextPercent,
+                  discoveredStepTitles: Array.isArray(jobData.progress?.discoveredStepTitles)
+                    ? jobData.progress.discoveredStepTitles
+                    : base.discoveredStepTitles ?? [],
+                };
+              });
             }
 
             if (jobData.status === 'done' && jobData.result) {
@@ -927,7 +935,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                     className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
                   >
                     <div
-                      className="w-full h-full rounded-full bg-emerald-600 dark:bg-emerald-500 origin-right transition-transform duration-200 ease-out"
+                      className="w-full h-full rounded-full bg-emerald-600 dark:bg-emerald-500 origin-right transition-transform duration-500 ease-out"
                       style={{ transform: `scaleX(${Math.max(0.05, prog.percent / 100)})` }}
                     />
                   </div>

@@ -147,15 +147,35 @@ test('extractStreamedAnalysisProgress tracks milestones and ignores overviewChap
   const connectingWait = extractStreamedAnalysisProgress('', 'connecting', 0, undefined, 10);
   assert.equal(connectingWait.percent, 11);
 
-  const thinkingSnap = extractStreamedAnalysisProgress('', 'thinking', 2, 'بررسی گراف', 4);
+  const thinkingSnap = extractStreamedAnalysisProgress('', 'thinking', 2, 'بررسی گراف', 4, undefined, 75);
   assert.equal(thinkingSnap.phase, 'thinking');
-  assert.equal(thinkingSnap.percent, 20);
-  assert.equal(thinkingSnap.thoughtHint, 'بررسی گراف');
-
-  const sustainedThinking = extractStreamedAnalysisProgress('', 'thinking', 12, 'تحلیل عمیق‌تر', 16);
   assert.ok(
-    sustainedThinking.percent > 28 && sustainedThinking.percent <= 42,
-    `Expected thinking percent > 28 and <= 42, got ${sustainedThinking.percent}`
+    thinkingSnap.percent > 14 && thinkingSnap.percent < 35,
+    `Expected early thinking percent between 15 and 34, got ${thinkingSnap.percent}`
+  );
+  assert.equal(thinkingSnap.thoughtHint, 'بررسی گراف');
+  assert.equal(thinkingSnap.hasTitle, false);
+  assert.equal(thinkingSnap.hasStory, false);
+  assert.equal(thinkingSnap.hasFeatures, false);
+  assert.equal(thinkingSnap.streamedChars, 0);
+
+  const sustainedThinking = extractStreamedAnalysisProgress('', 'thinking', 30, 'تحلیل عمیق‌تر', 45, undefined, 75);
+  assert.ok(
+    sustainedThinking.percent > 42 && sustainedThinking.percent <= 92,
+    `Expected sustained thinking percent to climb past 42 and stay <= 92, got ${sustainedThinking.percent}`
+  );
+
+  const longThinking = extractStreamedAnalysisProgress('', 'thinking', 120, 'نهایی‌سازی', 240, undefined, 75);
+  assert.ok(
+    longThinking.percent > sustainedThinking.percent && longThinking.percent <= 92,
+    `Expected long thinking percent > ${sustainedThinking.percent} and <= 92, got ${longThinking.percent}`
+  );
+
+  const highBudget = extractStreamedAnalysisProgress('', 'thinking', 0, undefined, 45, undefined, 130);
+  const lowBudget = extractStreamedAnalysisProgress('', 'thinking', 0, undefined, 45, undefined, 40);
+  assert.ok(
+    lowBudget.percent > highBudget.percent,
+    `Expected low reasoning budget (${lowBudget.percent}%) to pace ahead of high (${highBudget.percent}%) at 45s`
   );
 
   const partial = `{
@@ -628,11 +648,28 @@ test('extractStreamedFeatureProgress tracks provider, speed, thinkingCount, perc
     elapsedSeconds: 12,
     providerLabel: 'OpenAI',
     model: 'gpt-5',
+    expectedDurationSeconds: 55,
   });
   assert.equal(thinking.phase, 'thinking');
   assert.equal(thinking.thinkingCount, 5);
   assert.equal(thinking.thoughtHint, 'ردیابی مسیر ورود درس');
-  assert.ok(thinking.percent >= 15 && thinking.percent <= 40);
+  assert.ok(thinking.percent > 15 && thinking.percent < 55);
+  assert.equal(thinking.hasSteps, false);
+  assert.equal(thinking.hasSummary, false);
+
+  const sustainedFeatureThinking = extractStreamedFeatureProgress({
+    partialJson: '',
+    phase: 'thinking',
+    thinkingCount: 35,
+    elapsedSeconds: 45,
+    providerLabel: 'Gemini',
+    model: 'gemini-4-helium',
+    expectedDurationSeconds: 55,
+  });
+  assert.ok(
+    sustainedFeatureThinking.percent > 40 && sustainedFeatureThinking.percent <= 92,
+    `Expected sustained feature thinking percent > 40 and <= 92, got ${sustainedFeatureThinking.percent}`
+  );
 
   const partial = `{
     "featureId": "lesson-progress",

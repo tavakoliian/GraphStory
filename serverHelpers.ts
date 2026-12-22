@@ -66,13 +66,49 @@ export function sliceJsonArrayContentAfterKey(partialJson: string, key: string):
   return partialJson.slice(start);
 }
 
+export function getExpectedAnalysisDurationSeconds(
+  reasoningLevel: string | undefined,
+  isFeatureWalkthrough = false
+): number {
+  const level = (reasoningLevel || "medium").toLowerCase();
+  if (isFeatureWalkthrough) {
+    if (level === "low") return 32;
+    if (level === "high") return 95;
+    return 55;
+  }
+  if (level === "low") return 40;
+  if (level === "high") return 130;
+  return 75;
+}
+
+export function computeSmoothWaitingPercent(params: {
+  startPercent: number;
+  maxPercent: number;
+  elapsedSeconds: number;
+  thinkingEventsCount?: number;
+  expectedDurationSeconds?: number;
+}): number {
+  const { startPercent, maxPercent, elapsedSeconds, thinkingEventsCount = 0 } = params;
+  const span = Math.max(0, maxPercent - startPercent);
+  const safeElapsed = Math.max(0, Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0);
+  const safeEvents = Math.max(0, Number.isFinite(thinkingEventsCount) ? thinkingEventsCount : 0);
+  // Drive smoothly from wall-clock elapsed seconds, falling back to heartbeat ticks
+  // so progress never stalls artificially at 40-42% while waiting for non-streaming models.
+  const effectiveSeconds = Math.max(safeElapsed, safeEvents * 1.2);
+  const expected = Math.max(20, params.expectedDurationSeconds ?? 65);
+  const tau = expected * 0.55;
+  const ratio = 1 - Math.exp(-effectiveSeconds / tau);
+  return Math.min(maxPercent, Math.round(startPercent + span * ratio));
+}
+
 export function extractStreamedAnalysisProgress(
   partialJson: string,
   phase: AiStreamPhase,
   thinkingEventsCount = 0,
   thoughtHint?: string,
   elapsedSeconds = 0,
-  statusHint?: string
+  statusHint?: string,
+  expectedDurationSeconds?: number
 ): AiStreamProgressSnapshot {
   const hasTitle = /"projectTitle"\s*:/.test(partialJson);
   const hasSummary = /"(?:appSummary|architectureHighlight)"\s*:/.test(partialJson);
@@ -99,7 +135,13 @@ export function extractStreamedAnalysisProgress(
 
   let percent = Math.min(13, 6 + Math.floor(Math.max(0, elapsedSeconds) / 2));
   if (phase === "thinking") {
-    percent = Math.min(42, Math.round(14 + 28 * (1 - Math.exp(-thinkingEventsCount / 8))));
+    percent = computeSmoothWaitingPercent({
+      startPercent: 14,
+      maxPercent: 92,
+      elapsedSeconds,
+      thinkingEventsCount,
+      expectedDurationSeconds: expectedDurationSeconds ?? 75,
+    });
   } else if (phase === "generating") {
     let score = 34;
     if (hasTitle) score += 6;
@@ -160,6 +202,7 @@ export function extractStreamedFeatureProgress(params: {
   providerLabel?: string;
   model?: string;
   statusHint?: string;
+  expectedDurationSeconds?: number;
 }): FeatureStreamProgressSnapshot {
   const {
     partialJson,
@@ -171,6 +214,7 @@ export function extractStreamedFeatureProgress(params: {
     providerLabel,
     model,
     statusHint,
+    expectedDurationSeconds,
   } = params;
 
   const hasSummary = /"(?:featureTitle|entryPointSummary)"\s*:/.test(partialJson);
@@ -199,7 +243,13 @@ export function extractStreamedFeatureProgress(params: {
   const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
   let percent = Math.min(14, 5 + Math.floor(safeElapsed / 2));
   if (phase === "thinking") {
-    percent = Math.min(40, Math.round(15 + 25 * (1 - Math.exp(-thinkingCount / 6))));
+    percent = computeSmoothWaitingPercent({
+      startPercent: 15,
+      maxPercent: 92,
+      elapsedSeconds: safeElapsed,
+      thinkingEventsCount: thinkingCount,
+      expectedDurationSeconds: expectedDurationSeconds ?? 55,
+    });
   } else if (phase === "generating") {
     let score = 36;
     if (hasSummary) score += 8;

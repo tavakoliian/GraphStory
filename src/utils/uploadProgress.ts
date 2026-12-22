@@ -184,6 +184,11 @@ export function getUploadStageLabel(stage: UploadStage): string {
   }
 }
 
+function isRoutineInitialSendHint(hint: string | undefined): boolean {
+  if (!hint) return true;
+  return /^(?:در حال ارسال درخواست مستقیم به|ارسال مستقیم به)/.test(hint.trim());
+}
+
 export function getAiAnalysisStageLabel(ai: AiAnalysisProgressState): string {
   if (ai.phase === 'done') {
     return 'تحلیل معماری با هوش مصنوعی تکمیل شد';
@@ -192,6 +197,19 @@ export function getAiAnalysisStageLabel(ai: AiAnalysisProgressState): string {
     return ai.statusHint || 'در حال برقراری اتصال با سرویس هوش مصنوعی...';
   }
   if (ai.phase === 'thinking') {
+    if (ai.statusHint && !isRoutineInitialSendHint(ai.statusHint)) {
+      return ai.statusHint;
+    }
+    const elapsed = ai.elapsedSeconds ?? 0;
+    if (elapsed >= 75) {
+      return 'در حال جمع‌بندی نهایی و بستن ساختار JSON پاسخ (تحلیل عمیق)...';
+    }
+    if (elapsed >= 40) {
+      return 'مدل در حال تدوین داستان معماری فارسی و استخراج قابلیت‌ها است...';
+    }
+    if (elapsed >= 15) {
+      return 'مدل در حال تحلیل ارتباط فایل‌ها، گره‌های گراف و معماری پروژه است...';
+    }
     return ai.statusHint || 'مدل در حال تحلیل معماری و آماده‌سازی خروجی JSON است...';
   }
   if (ai.hasFeatures) {
@@ -217,6 +235,19 @@ export function getFeatureAnalysisStageLabel(progress: FeatureAnalysisProgressSt
     return progress.statusHint || `در حال ارسال مستقیم سورس‌کد به ${provider}...`;
   }
   if (progress.phase === 'thinking') {
+    if (progress.statusHint && !isRoutineInitialSendHint(progress.statusHint)) {
+      return progress.statusHint;
+    }
+    const elapsed = progress.elapsedSeconds ?? 0;
+    if (elapsed >= 60) {
+      return `${provider} در حال نهایی‌سازی JSON مسیر اجرا و توضیحات فارسی است...`;
+    }
+    if (elapsed >= 30) {
+      return `${provider} در حال نوشتن روایت آموزشی گام‌ها و توضیحات خط‌به‌خط است...`;
+    }
+    if (elapsed >= 12) {
+      return `${provider} در حال ردیابی زنجیره فراخوانی توابع و جریان داده است...`;
+    }
     return (
       progress.statusHint ||
       `${provider} در حال بررسی جریان اجرا و تولید پاسخ مستقیم است...`

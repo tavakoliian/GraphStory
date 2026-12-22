@@ -104,6 +104,7 @@ async function pollAnalysisJob(params: {
   const startedAt = performance.now();
   let consecutiveErrors = 0;
   let totalDownloadedBytes = 0;
+  let maxPercent = 0;
 
   while (performance.now() - startedAt < MAX_POLL_DURATION_MS) {
     if (signal?.aborted) {
@@ -134,7 +135,12 @@ async function pollAnalysisJob(params: {
       consecutiveErrors = 0;
 
       if (data.progress) {
-        onAiProgress(data.progress);
+        const nextPercent = Math.max(maxPercent, data.progress.percent ?? 0);
+        maxPercent = nextPercent;
+        onAiProgress({
+          ...data.progress,
+          percent: nextPercent,
+        });
       }
 
       if (data.status === 'done' && data.result) {

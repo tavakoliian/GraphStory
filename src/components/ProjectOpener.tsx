@@ -493,7 +493,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
                   className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
                 >
                   <div
-                    className="w-full h-full rounded-full bg-emerald-600 dark:bg-emerald-500 origin-right transition-transform duration-200 ease-out"
+                    className="w-full h-full rounded-full bg-emerald-600 dark:bg-emerald-500 origin-right transition-transform duration-500 ease-out"
                     style={{ transform: `scaleX(${Math.max(0.04, aiProgress.percent / 100)})` }}
                   />
                 </div>

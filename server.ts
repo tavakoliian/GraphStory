@@ -8,6 +8,7 @@ import {
   extractStreamedAnalysisProgress,
   extractStreamedFeatureProgress,
   formatSourceFilesForPrompt,
+  getExpectedAnalysisDurationSeconds,
   inflateGzipBufferSafe,
   normalizeFeatureWalkthroughResult,
   normalizeProjectAnalysisResult,
@@ -526,6 +527,10 @@ app.post("/api/analyze-jobs", (req, res) => {
       let thinkingCount = 0;
       let statusHint = job.progress.statusHint;
       let accumulatedText = "";
+      let maxEmittedPercent = job.progress.percent;
+      const expectedDurationSeconds =
+        getExpectedAnalysisDurationSeconds(level, false) *
+        (effectiveMode === "map-reduce" ? Math.min(2.6, 1 + chunks.length * 0.25) : 1);
 
       const updateJobProgress = (percentOverride?: number, customHint?: string) => {
         if (customHint !== undefined) statusHint = customHint;
@@ -535,15 +540,17 @@ app.post("/api/analyze-jobs", (req, res) => {
           thinkingCount,
           undefined,
           getElapsedSeconds(),
-          statusHint
+          statusHint,
+          expectedDurationSeconds
         );
+        const rawNext =
+          percentOverride !== undefined ? Math.max(snap.percent, percentOverride) : snap.percent;
+        const clampedPercent = Math.max(maxEmittedPercent, rawNext);
+        maxEmittedPercent = clampedPercent;
         analysisJobStore.updateJob(job.jobId, {
           progress: {
             ...snap,
-            percent:
-              percentOverride !== undefined
-                ? Math.max(snap.percent, percentOverride)
-                : snap.percent,
+            percent: clampedPercent,
           },
         });
       };
@@ -551,9 +558,11 @@ app.post("/api/analyze-jobs", (req, res) => {
       const heartbeat = setInterval(() => {
         const live = analysisJobStore.getJob(job.jobId);
         if (!live || live.aborted || live.status !== "running") return;
-        thinkingCount += 1;
+        if (currentPhase === "thinking") {
+          thinkingCount += 1;
+        }
         updateJobProgress();
-      }, 1200);
+      }, 1000);
 
       analysisJobStore.updateJob(job.jobId, { status: "running" });
 
@@ -1039,6 +1048,7 @@ app.post("/api/analyze-project", async (req, res) => {
       extractStreamedAnalysisProgress("", "connecting", 0, undefined, 0, statusHint)
     );
 
+    const expectedDurationSeconds = getExpectedAnalysisDurationSeconds(level, false);
     const heartbeat = setInterval(() => {
       if (clientClosed || phase === "generating") return;
       if (phase === "thinking") {
@@ -1051,10 +1061,11 @@ app.post("/api/analyze-project", async (req, res) => {
           thinkingCount,
           lastThoughtHint,
           getElapsedSeconds(),
-          statusHint
+          statusHint,
+          expectedDurationSeconds
         )
       );
-    }, 1200);
+    }, 1000);
 
     let rawText = "";
     try {
@@ -1077,7 +1088,8 @@ app.post("/api/analyze-project", async (req, res) => {
               thinkingCount,
               lastThoughtHint,
               getElapsedSeconds(),
-              statusHint
+              statusHint,
+              expectedDurationSeconds
             )
           );
         },
@@ -1091,7 +1103,8 @@ app.post("/api/analyze-project", async (req, res) => {
                 thinkingCount,
                 lastThoughtHint,
                 getElapsedSeconds(),
-                statusHint
+                statusHint,
+                expectedDurationSeconds
               )
             );
           }
@@ -1110,7 +1123,8 @@ app.post("/api/analyze-project", async (req, res) => {
                 thinkingCount,
                 lastThoughtHint,
                 getElapsedSeconds(),
-                statusHint
+                statusHint,
+                expectedDurationSeconds
               )
             );
           }
@@ -1125,7 +1139,8 @@ app.post("/api/analyze-project", async (req, res) => {
             thinkingCount,
             lastThoughtHint,
             getElapsedSeconds(),
-            statusHint
+            statusHint,
+            expectedDurationSeconds
           );
           const now = Date.now();
           const milestoneChanged =
@@ -1463,24 +1478,33 @@ app.post("/api/feature-jobs", (req, res) => {
       let lastThoughtHint: string | undefined;
       let thinkingCount = 0;
       let firstTextByteAt: number | null = null;
+      let maxEmittedPercent = job.progress.percent;
+      const expectedDurationSeconds = getExpectedAnalysisDurationSeconds(prepared.level, true);
 
       const pushProgress = () => {
         const receiveSpeedBps =
           firstTextByteAt !== null && accumulatedText.length > 0
             ? Math.round((accumulatedText.length * 1000) / Math.max(400, Date.now() - firstTextByteAt))
             : 0;
+        const snap = extractStreamedFeatureProgress({
+          partialJson: accumulatedText,
+          phase,
+          thinkingCount,
+          thoughtHint: lastThoughtHint,
+          elapsedSeconds: getElapsedSeconds(),
+          receiveSpeedBps,
+          providerLabel,
+          model: execConfig.model,
+          statusHint,
+          expectedDurationSeconds,
+        });
+        const clampedPercent = Math.max(maxEmittedPercent, snap.percent);
+        maxEmittedPercent = clampedPercent;
         featureJobStore.updateJob(job.jobId, {
-          progress: extractStreamedFeatureProgress({
-            partialJson: accumulatedText,
-            phase,
-            thinkingCount,
-            thoughtHint: lastThoughtHint,
-            elapsedSeconds: getElapsedSeconds(),
-            receiveSpeedBps,
-            providerLabel,
-            model: execConfig.model,
-            statusHint,
-          }),
+          progress: {
+            ...snap,
+            percent: clampedPercent,
+          },
         });
       };
 
@@ -1492,9 +1516,11 @@ app.post("/api/feature-jobs", (req, res) => {
       const heartbeat = setInterval(() => {
         const live = featureJobStore.getJob(job.jobId);
         if (!live || live.aborted || live.status !== "running") return;
-        thinkingCount += 1;
+        if (phase === "thinking") {
+          thinkingCount += 1;
+        }
         pushProgress();
-      }, 1200);
+      }, 1000);
 
       featureJobStore.updateJob(job.jobId, { status: "running" });
 
@@ -1698,6 +1724,7 @@ app.post("/api/analyze-feature", async (req, res) => {
         firstTextByteAt !== null && accumulatedText.length > 0
           ? Math.round((accumulatedText.length * 1000) / Math.max(400, Date.now() - firstTextByteAt))
           : 0;
+      const expectedDurationSeconds = getExpectedAnalysisDurationSeconds(level, true);
       const snap = extractStreamedFeatureProgress({
         partialJson: accumulatedText,
         phase,
@@ -1708,6 +1735,7 @@ app.post("/api/analyze-feature", async (req, res) => {
         providerLabel,
         model: execConfig.model,
         statusHint,
+        expectedDurationSeconds,
       });
       const clampedPercent = Math.max(maxEmittedPercent, snap.percent);
       maxEmittedPercent = clampedPercent;
@@ -1749,7 +1777,7 @@ app.post("/api/analyze-feature", async (req, res) => {
             thinkingCount += 1;
           }
           emitProgress(true);
-        }, 1200)
+        }, 1000)
       : null;
 
     let rawText = "";

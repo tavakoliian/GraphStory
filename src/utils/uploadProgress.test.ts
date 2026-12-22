@@ -100,3 +100,36 @@ test('getFeatureAnalysisStageLabel reflects OpenAI/provider milestones cleanly',
   );
 });
 
+test('thinking stage labels evolve with elapsedSeconds and preserve failover hints', () => {
+  const initialSendHint = 'در حال ارسال درخواست مستقیم به Gemini (gemini-4-helium)...';
+  assert.match(
+    getAiAnalysisStageLabel({
+      ...INITIAL_AI_PROGRESS,
+      phase: 'thinking',
+      elapsedSeconds: 45,
+      statusHint: initialSendHint,
+    }),
+    /داستان معماری فارسی/
+  );
+  assert.match(
+    getAiAnalysisStageLabel({
+      ...INITIAL_AI_PROGRESS,
+      phase: 'thinking',
+      elapsedSeconds: 90,
+      statusHint: 'مدل gemini-4-helium پاسخ نداد؛ در حال دریافت سریع پاسخ از gemini-3.5-flash-lite...',
+    }),
+    /gemini-3\.5-flash-lite/
+  );
+  assert.match(
+    getFeatureAnalysisStageLabel({
+      ...INITIAL_FEATURE_PROGRESS,
+      phase: 'thinking',
+      elapsedSeconds: 35,
+      providerLabel: 'Gemini',
+      statusHint: initialSendHint,
+    }),
+    /روایت آموزشی/
+  );
+});
+
+
