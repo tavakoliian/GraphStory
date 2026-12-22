@@ -101,7 +101,7 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
           <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             نقشه کلی لایه‌های پروژه
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-sm text-slate-500 dark:text-slate-400">
             جریان ارتباط بین بخش‌های اصلی کد از راست به چپ. روی هر لایه کلیک کنید تا فایل‌های کلیدی و اتصال‌های آن را ببینید.
           </p>
         </div>
@@ -155,7 +155,7 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
                   <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {layer.title}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                     {layer.fileCount > 0 ? `${layer.fileCount} فایل · ` : ''}
                     {layer.symbolCount} گره
                   </div>
@@ -169,7 +169,7 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
                 >
                   <ArrowLeft className="w-4 h-4" />
                   {flowToNext && (
-                    <span className="text-[10px] font-mono tabular-nums text-sky-700 dark:text-sky-400 mt-0.5">
+                    <span className="text-xs font-mono tabular-nums text-sky-700 dark:text-sky-400 mt-0.5">
                       {flowToNext.count}
                     </span>
                   )}
@@ -203,7 +203,7 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                 فایل‌های کلیدی این لایه
               </div>
               {selectedLayer.sampleFiles.length > 0 ? (
@@ -214,7 +214,7 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
                       className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5 min-w-0"
                     >
                       <FileCode2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span dir="ltr" className="font-mono text-[11px] truncate">
+                      <span dir="ltr" className="font-mono text-xs truncate">
                         {filePath}
                       </span>
                     </li>
@@ -228,7 +228,7 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
             </div>
 
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                 ارتباط خروجی به سایر لایه‌ها
               </div>
               {selectedLayer.outgoingEdges.length > 0 ? (
@@ -239,10 +239,10 @@ export const ArchitectureLayerMap: React.FC<ArchitectureLayerMapProps> = ({ grap
                       className="flex items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5"
                     >
                       <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200 font-medium">
-                        <ArrowLeft className="w-3 h-3 text-sky-600 dark:text-sky-400" />
+                        <ArrowLeft className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                         <span>{edge.toTitle}</span>
                       </span>
-                      <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                      <span className="font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400">
                         {edge.count} یال
                       </span>
                     </li>

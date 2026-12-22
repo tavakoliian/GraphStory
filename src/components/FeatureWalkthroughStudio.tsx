@@ -664,7 +664,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   return (
     <div className="min-h-[calc(100vh-4rem)] flex flex-col lg:flex-row bg-slate-50 dark:bg-slate-950">
       {/* Sidebar: Feature List */}
-      <aside className="w-full lg:w-80 shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-l border-slate-200 dark:border-slate-800 flex flex-col">
+      <aside className="w-full lg:w-[21rem] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-l border-slate-200 dark:border-slate-800 flex flex-col">
         {/* Project brief & quick link to overview story */}
         <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
           <div className="flex items-start justify-between gap-2">
@@ -675,13 +675,13 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                   {bundle.projectFolderName}
                 </span>
               </div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1 truncate">
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 mt-1 truncate">
                 {analysis.projectTitle}
               </h2>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             <span>{coverageSummary.featureCount} قابلیت</span>
             <span aria-hidden="true">·</span>
             <span>{bundle.graph.nodes.length} گره</span>
@@ -691,7 +691,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             </span>
           </div>
           {coverageSummary.totalDomains > 1 && (
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               پوشش ماژول‌ها: {coverageSummary.coveredDomains} از {coverageSummary.totalDomains} دامنه
             </div>
           )}
@@ -699,7 +699,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           <button
             type="button"
             onClick={onOpenOverviewStory}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-950 text-xs font-medium transition-colors cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-950 text-xs font-medium transition-colors cursor-pointer"
           >
             <Volume2 className="w-3.5 h-3.5" />
             <span>شنیدن داستان صوتی کلی اپلیکیشن</span>
@@ -727,7 +727,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                   key={cat}
                   type="button"
                   onClick={() => setSelectedCategory(cat)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     selectedCategory === cat
                       ? 'bg-sky-600 dark:bg-sky-500 text-white dark:text-slate-950'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -760,13 +760,13 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                       : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1">
                     <span className="font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
                       {String(index + 1).padStart(2, '0')}
                     </span>
                     <div className="flex items-center gap-1.5 min-w-0">
                       {feature.source === 'discovered' && (
-                        <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
+                        <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
                           جدید
                         </span>
                       )}
@@ -780,13 +780,13 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                   >
                     {feature.title}
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-6">
                     {feature.summary}
                   </p>
                   {(feature.domain || feature.entryFile) && (
                     <div
                       dir="ltr"
-                      className="mt-1.5 text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate text-left"
+                      className="mt-1.5 text-xs font-mono text-slate-400 dark:text-slate-500 truncate text-left"
                     >
                       {feature.entryFile || feature.domain}
                     </div>
@@ -816,7 +816,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
               </span>
             </button>
             {discoverNotice && (
-              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed text-center">
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed text-center">
                 {discoverNotice}
               </p>
             )}
@@ -1195,7 +1195,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
             {/* Dual Stage: Animated Graph + Synchronized Code & Line-by-Line Explanation */}
             <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-              <div className="xl:col-span-7 min-h-[460px] xl:h-[min(640px,calc(100vh-11rem))] xl:sticky xl:top-20">
+              <div className="xl:col-span-7 min-h-[520px] xl:h-[min(700px,calc(100vh-10rem))] xl:sticky xl:top-20">
                 <AnimatedFlowGraph
                   walkthrough={activeWalkthrough}
                   activeStepIndex={activeStepIndex}

@@ -199,21 +199,48 @@ async function readResponseTextWithTimeout(
   }
 }
 
-async function raceWithIdleTimeout<T>(
-  promise: Promise<T>,
+async function runWithAbortableTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
-  onTimeoutMessage: string
+  onTimeoutMessage: string,
+  isAborted: () => boolean = () => false
 ): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollAbort: ReturnType<typeof setInterval> | undefined;
+  let settled = false;
+
+  const task = Promise.resolve().then(() => fn(controller.signal));
+  // Prevent unhandled rejection when timeout/abort wins the race
+  task.catch(() => {});
+
+  const guard = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      controller.abort();
+      reject(new StreamStallError(onTimeoutMessage));
+    }, timeoutMs);
+    pollAbort = setInterval(() => {
+      if (settled) return;
+      if (isAborted()) {
+        settled = true;
+        controller.abort();
+        reject(new StreamStallError("درخواست به‌دلیل لغو کاربر متوقف شد."));
+      }
+    }, 400);
+  });
+
   try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new StreamStallError(onTimeoutMessage)), timeoutMs);
-      }),
-    ]);
+    const result = await Promise.race([task, guard]);
+    settled = true;
+    return result;
+  } catch (err) {
+    settled = true;
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
+    if (pollAbort) clearInterval(pollAbort);
   }
 }
 
@@ -977,29 +1004,36 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       timeoutMs: number,
       customPrompt: string = prompt
     ): Promise<string> => {
-      const interaction = await raceWithIdleTimeout(
-        client.interactions.create({
-          model: targetModel,
-          input: customPrompt,
-          system_instruction: systemInstruction,
-          ...(passThinkingLevel
-            ? {
-                generation_config: {
-                  thinking_level: level,
-                  thinking_summaries: "auto",
-                },
-              }
-            : {}),
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema,
-          },
-          stream: false,
-          store: false,
-        }),
+      const interaction = await runWithAbortableTimeout(
+        (signal) =>
+          client.interactions.create(
+            {
+              model: targetModel,
+              input: customPrompt,
+              system_instruction: systemInstruction,
+              ...(passThinkingLevel
+                ? {
+                    generation_config: {
+                      thinking_level: level,
+                    },
+                  }
+                : {}),
+              response_format: {
+                type: "text",
+                mime_type: "application/json",
+                schema,
+              },
+              stream: false,
+              store: false,
+            },
+            {
+              signal,
+              timeout_ms: timeoutMs,
+            }
+          ),
         timeoutMs,
-        `دریافت پاسخ از مدل ${targetModel} بیش از حد طول کشید (${Math.round(timeoutMs / 1000)} ثانیه).`
+        `دریافت پاسخ از مدل ${targetModel} بیش از حد طول کشید (${Math.round(timeoutMs / 1000)} ثانیه).`,
+        isAborted
       );
 
       if (isAborted()) return "";
@@ -1027,26 +1061,29 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     ): Promise<string> => {
       const supportsThinkingBudget = /2\.5|thinking/i.test(targetModel);
       const thinkingBudget = level === "low" ? 1024 : level === "medium" ? 4096 : 8192;
-      const response = await raceWithIdleTimeout(
-        client.models.generateContent({
-          model: targetModel,
-          contents: prompt,
-          config: {
-            systemInstruction,
-            responseMimeType: "application/json",
-            responseJsonSchema: schema,
-            ...(supportsThinkingBudget
-              ? {
-                  thinkingConfig: {
-                    thinkingBudget,
-                    includeThoughts: false,
-                  },
-                }
-              : {}),
-          },
-        }),
+      const response = await runWithAbortableTimeout(
+        (signal) =>
+          client.models.generateContent({
+            model: targetModel,
+            contents: prompt,
+            config: {
+              systemInstruction,
+              responseMimeType: "application/json",
+              responseJsonSchema: schema,
+              abortSignal: signal,
+              ...(supportsThinkingBudget
+                ? {
+                    thinkingConfig: {
+                      thinkingBudget,
+                      includeThoughts: false,
+                    },
+                  }
+                : {}),
+            },
+          }),
         timeoutMs,
-        `دریافت پاسخ از مدل ${targetModel} بیش از حد طول کشید (${Math.round(timeoutMs / 1000)} ثانیه).`
+        `دریافت پاسخ از مدل ${targetModel} بیش از حد طول کشید (${Math.round(timeoutMs / 1000)} ثانیه).`,
+        isAborted
       );
 
       if (isAborted()) return "";
@@ -1069,12 +1106,27 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       return extractJsonObjectText(rawOutput.trim());
     };
 
-    const isTransientGeminiFailoverError = (err: unknown): boolean => {
-      if (err instanceof StreamStallError) return true;
+    const getGeminiFailoverReason = (err: unknown): "timeout" | "traffic" | null => {
+      if (err instanceof StreamStallError) return "timeout";
       const msg = err instanceof Error ? err.message : String(err);
-      return /503|504|UNAVAILABLE|high demand|overloaded|timed?\s*out|بیش از حد طول کشید/i.test(
-        msg
-      );
+      if (/timed?\s*out|ETIMEDOUT|DEADLINE_EXCEEDED|بیش از حد طول کشید/i.test(msg)) {
+        return "timeout";
+      }
+      if (/503|504|UNAVAILABLE|high demand|overloaded/i.test(msg)) {
+        return "traffic";
+      }
+      return null;
+    };
+
+    const formatFailoverStatusHint = (
+      failedModel: string,
+      reason: "timeout" | "traffic",
+      waitedMs: number
+    ): string => {
+      if (reason === "timeout") {
+        return `مدل ${failedModel} در مهلت ${Math.round(waitedMs / 1000)} ثانیه پاسخ نداد؛ در حال دریافت سریع پاسخ از gemini-3.5-flash-lite...`;
+      }
+      return `مدل ${failedModel} با ترافیک یا شلوغی سرور مواجه است؛ در حال دریافت سریع پاسخ از gemini-3.5-flash-lite...`;
     };
 
     onStartThinking();
@@ -1084,8 +1136,9 @@ export async function streamProjectAnalysisAcrossProviders(params: {
     let extracted = "";
 
     if (useInteractions) {
-      // Give Gemini 4 enough headroom for large project digests instead of aborting at 25s
-      const gemini4Budget = level === "high" ? 75_000 : 60_000;
+      // Give flagship Gemini 4 reasoning models realistic headroom for deep Persian JSON outputs
+      const gemini4Budget =
+        level === "high" ? 150_000 : level === "medium" ? 120_000 : 90_000;
       const primaryTimeoutMs = /^gemini-4/i.test(execConfig.model)
         ? Math.min(requestTimeoutMs, gemini4Budget)
         : requestTimeoutMs;
@@ -1103,15 +1156,16 @@ export async function streamProjectAnalysisAcrossProviders(params: {
           extracted = await runGeminiInteractions(
             execConfig.model,
             false,
-            Math.min(requestTimeoutMs, 75_000),
+            Math.min(requestTimeoutMs, 90_000),
             buildRetryPrompt("context")
           );
         } else {
-          if (!isTransientGeminiFailoverError(primaryErr)) {
+          const failoverReason = getGeminiFailoverReason(primaryErr);
+          if (!failoverReason) {
             throw primaryErr;
           }
           onStatusHint?.(
-            `مدل ${execConfig.model} با تأخیر یا ترافیک مواجه شد؛ در حال دریافت سریع پاسخ از gemini-3.5-flash-lite...`
+            formatFailoverStatusHint(execConfig.model, failoverReason, primaryTimeoutMs)
           );
           try {
             const shrunk = buildRetryPrompt ? buildRetryPrompt("timeout") : prompt;
@@ -1122,11 +1176,19 @@ export async function streamProjectAnalysisAcrossProviders(params: {
               shrunk
             );
           } catch (secondaryErr) {
-            if (isAborted() || !isTransientGeminiFailoverError(secondaryErr)) {
+            const secondaryReason = getGeminiFailoverReason(secondaryErr);
+            if (isAborted() || !secondaryReason) {
               throw secondaryErr;
             }
-            onStatusHint?.("در حال دریافت پاسخ جایگزین از gemini-2.5-flash...");
-            extracted = await runGeminiGenerateContent("gemini-2.5-flash", 75_000);
+            onStatusHint?.(
+              secondaryReason === "timeout"
+                ? "پاسخ gemini-3.5-flash-lite نیز بیش از حد طول کشید؛ در حال دریافت پاسخ جایگزین از gemini-2.5-flash..."
+                : "مدل gemini-3.5-flash-lite نیز شلوغ است؛ در حال دریافت پاسخ جایگزین از gemini-2.5-flash..."
+            );
+            extracted = await runGeminiGenerateContent(
+              "gemini-2.5-flash",
+              Math.min(requestTimeoutMs, 60_000)
+            );
           }
         }
       }
@@ -1134,11 +1196,12 @@ export async function streamProjectAnalysisAcrossProviders(params: {
       try {
         extracted = await runGeminiGenerateContent(execConfig.model, requestTimeoutMs);
       } catch (primaryErr) {
-        if (isAborted() || !isTransientGeminiFailoverError(primaryErr)) {
+        const failoverReason = getGeminiFailoverReason(primaryErr);
+        if (isAborted() || !failoverReason) {
           throw primaryErr;
         }
         onStatusHint?.(
-          `مدل ${execConfig.model} شلوغ است؛ در حال دریافت سریع پاسخ از gemini-3.5-flash-lite...`
+          formatFailoverStatusHint(execConfig.model, failoverReason, requestTimeoutMs)
         );
         extracted = await runGeminiInteractions(
           "gemini-3.5-flash-lite",

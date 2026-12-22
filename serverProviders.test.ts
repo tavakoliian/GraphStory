@@ -393,6 +393,162 @@ test('streamProjectAnalysisAcrossProviders fails over from gemini-4-hydrogen 503
   assert.deepEqual(calledModels, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
   assert.equal(JSON.parse(result).projectTitle, 'پاسخ جایگزین جمینای');
   assert.ok(statusHints.some((h) => h.includes('gemini-3.5-flash-lite')));
+  assert.ok(statusHints.some((h) => h.includes('ترافیک یا شلوغی')));
+  assert.ok(!statusHints.some((h) => h.includes('مهلت')));
+});
+
+test('Gemini 4 non-streaming interactions omit thinking_summaries, pass AbortSignal, and use realistic timeout_ms budgets', async () => {
+  const captured: Array<{ args: Record<string, unknown>; options?: Record<string, unknown> }> = [];
+  const mockGeminiAi = {
+    interactions: {
+      create: async (args: Record<string, unknown>, options?: Record<string, unknown>) => {
+        captured.push({ args, options });
+        return {
+          output_text: '{"projectTitle":"تست بودجه","features":[]}',
+        };
+      },
+    },
+  } as unknown as GoogleGenAI;
+
+  for (const [level, expectedMs] of [
+    ['low', 90_000],
+    ['medium', 120_000],
+    ['high', 150_000],
+  ] as const) {
+    captured.length = 0;
+    await streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'gemini',
+        apiKey: 'AIzaTest',
+        baseUrl: '',
+        model: 'gemini-4-helium',
+        usedServerFallbackKey: true,
+      },
+      defaultAiClient: mockGeminiAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level,
+      schema: { type: 'object' },
+      isAborted: () => false,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    });
+
+    assert.equal(captured.length, 1);
+    const genCfg = captured[0].args.generation_config as Record<string, unknown>;
+    assert.equal(genCfg.thinking_level, level);
+    assert.equal(genCfg.thinking_summaries, undefined);
+    assert.equal(captured[0].args.stream, false);
+    assert.equal(captured[0].options?.timeout_ms, expectedMs);
+    assert.ok(captured[0].options?.signal instanceof AbortSignal);
+    assert.equal((captured[0].options?.signal as AbortSignal).aborted, false);
+  }
+});
+
+test('Gemini 4 timeout aborts the underlying signal and emits distinct timeout failover hint', async () => {
+  const signals: AbortSignal[] = [];
+  const calledModels: string[] = [];
+  const statusHints: string[] = [];
+
+  const mockGeminiAi = {
+    interactions: {
+      create: async (args: Record<string, unknown>, options?: Record<string, unknown>) => {
+        const m = String(args.model);
+        calledModels.push(m);
+        if (options?.signal instanceof AbortSignal) {
+          signals.push(options.signal);
+        }
+        if (m === 'gemini-4-helium') {
+          return new Promise(() => {
+            // simulate hung request
+          });
+        }
+        return {
+          output_text: '{"projectTitle":"جایگزین پس از تایم‌اوت","features":[]}',
+        };
+      },
+    },
+  } as unknown as GoogleGenAI;
+
+  const result = await streamProjectAnalysisAcrossProviders({
+    execConfig: {
+      provider: 'gemini',
+      apiKey: 'AIzaTest',
+      baseUrl: '',
+      model: 'gemini-4-helium',
+      usedServerFallbackKey: true,
+    },
+    defaultAiClient: mockGeminiAi,
+    prompt: 'test',
+    systemInstruction: 'test',
+    level: 'medium',
+    schema: { type: 'object' },
+    isAborted: () => false,
+    onStartThinking: () => {},
+    onThoughtHint: () => {},
+    onTextChunk: () => {},
+    onStatusHint: (h) => statusHints.push(h),
+    streamTimeouts: { fallbackTimeoutMs: 60 },
+  });
+
+  assert.deepEqual(calledModels, ['gemini-4-helium', 'gemini-3.5-flash-lite']);
+  assert.equal(signals[0]?.aborted, true);
+  assert.equal(JSON.parse(result).projectTitle, 'جایگزین پس از تایم‌اوت');
+  assert.ok(statusHints.some((h) => h.includes('مهلت') && h.includes('پاسخ نداد')));
+  assert.ok(!statusHints.some((h) => h.includes('ترافیک یا شلوغی')));
+});
+
+test('Gemini 4 aborts underlying request without failing over when caller cancels job', async () => {
+  let aborted = false;
+  let capturedSignal: AbortSignal | undefined;
+  const calledModels: string[] = [];
+
+  const mockGeminiAi = {
+    interactions: {
+      create: async (args: Record<string, unknown>, options?: Record<string, unknown>) => {
+        calledModels.push(String(args.model));
+        if (options?.signal instanceof AbortSignal) {
+          capturedSignal = options.signal;
+        }
+        aborted = true;
+        return new Promise(() => {
+          // hang until pollAbort fires
+        });
+      },
+    },
+  } as unknown as GoogleGenAI;
+
+  await assert.rejects(() =>
+    streamProjectAnalysisAcrossProviders({
+      execConfig: {
+        provider: 'gemini',
+        apiKey: 'AIzaTest',
+        baseUrl: '',
+        model: 'gemini-4-helium',
+        usedServerFallbackKey: true,
+      },
+      defaultAiClient: mockGeminiAi,
+      prompt: 'test',
+      systemInstruction: 'test',
+      level: 'low',
+      schema: { type: 'object' },
+      isAborted: () => aborted,
+      onStartThinking: () => {},
+      onThoughtHint: () => {},
+      onTextChunk: () => {},
+    })
+  );
+
+  assert.deepEqual(calledModels, ['gemini-4-helium']);
+  assert.equal(capturedSignal?.aborted, true);
+});
+
+test('formatProviderRuntimeError returns HTTP 504 on Gemini timeout errors instead of 500', () => {
+  const err = new Error('دریافت پاسخ از مدل gemini-4-helium بیش از حد طول کشید (120 ثانیه).');
+  const formatted = formatProviderRuntimeError('gemini', err, 'AIzaTest');
+  assert.equal(formatted.status, 504);
+  assert.match(formatted.message, /gemini-4-helium/);
 });
 
 test('streamProjectAnalysisAcrossProviders retries OpenAI without response_format when initial content is empty', async () => {

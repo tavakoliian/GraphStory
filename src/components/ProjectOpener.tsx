@@ -177,7 +177,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
   ];
 
   return (
-    <main className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-8 sm:py-10">
+    <main className="w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-10">
       <div className="space-y-5">
         {/* Mandatory Graphify folder instruction banner */}
         <section
@@ -189,10 +189,10 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
               <AlertCircle className="w-4 h-4" />
             </div>
             <div className="space-y-0.5 text-sm leading-relaxed text-amber-950 dark:text-amber-100">
-              <p className="font-semibold text-[13px]">
+              <p className="font-semibold">
                 نکته ضروری پیش از باز کردن پوشه پروژه:
               </p>
-              <p className="text-xs sm:text-[13px]">
+              <p className="text-sm">
                 فایل‌های{' '}
                 <code dir="ltr" className="font-mono text-xs bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 rounded text-amber-950 dark:text-amber-100">
                   graph.html
@@ -226,7 +226,7 @@ export const ProjectOpener: React.FC<ProjectOpenerProps> = ({
 
         {/* 3 Reasoning Level Plans */}
         <section aria-label="انتخاب پلن و سطح استدلال هوش مصنوعی" className="space-y-2.5">
-          <h2 className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+          <h2 className="text-sm font-semibold text-slate-600 dark:text-slate-400">
             انتخاب پلن تحلیل
           </h2>
 

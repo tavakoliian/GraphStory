@@ -9,8 +9,15 @@
 @layer base {
   html {
     font-family: var(--font-sans);
+    font-size: 16.5px;
     scroll-behavior: smooth;
     color-scheme: light;
+  }
+
+  @media (min-width: 640px) {
+    html {
+      font-size: 18px;
+    }
   }
 
   html.dark {

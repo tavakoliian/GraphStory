@@ -612,7 +612,10 @@ app.post("/api/analyze-jobs", (req, res) => {
               onStartThinking: () => {},
               onThoughtHint: () => {},
               onTextChunk: () => {},
-              streamTimeouts: { fallbackTimeoutMs: 90_000 },
+              onStatusHint: (hint) => {
+                if (!isJobAborted()) updateJobProgress(undefined, hint);
+              },
+              streamTimeouts: { fallbackTimeoutMs: 120_000 },
             });
             const repairedMap = repairAndParseJsonObject(mapRaw);
             return normalizeMapChunkSummary(repairedMap, chunkObj.index, plan.maxMapCandidates);

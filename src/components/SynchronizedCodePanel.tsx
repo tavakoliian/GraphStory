@@ -128,16 +128,16 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
             </span>
           </div>
 
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+          <span className="text-xs text-slate-500 dark:text-slate-400">
             {hasRealSourceCode ? 'کد واقعی پروژه' : 'کد بازسازی‌شده از گراف'}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{step.title}</h3>
+          <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">{step.title}</h3>
           <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
             <FileCode2 className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
-            <code dir="ltr" className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+            <code dir="ltr" className="font-mono text-xs text-slate-700 dark:text-slate-300">
               {step.filePath}:{step.startLine}-{step.endLine}
             </code>
           </div>
@@ -146,7 +146,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
       {/* Synchronized Code Block (LTR) */}
       <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-        <div dir="ltr" className="bg-slate-950 text-slate-100 p-3 font-mono text-xs overflow-x-auto">
+        <div dir="ltr" className="bg-slate-950 text-slate-100 p-3.5 font-mono text-[13px] leading-6 overflow-x-auto">
           {snippetLines.map((lineText, idx) => {
             const lineNum = step.startLine + idx;
             const hasExp = explanationMap.has(lineNum);
@@ -208,11 +208,11 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
             {showMentorGuide && (
               <div
                 data-testid="step-mentor-guide"
-                className="px-4 pb-4 space-y-2.5 text-[12.5px] leading-6"
+                className="px-4 pb-4 space-y-2.5 text-sm leading-7"
               >
                 {step.whyItExists && (
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5 space-y-1">
-                    <div className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
+                    <div className="text-xs font-semibold text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
                       <HelpCircle className="w-3.5 h-3.5" />
                       <span>چرا این بخش وجود دارد؟</span>
                     </div>
@@ -222,7 +222,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
                 {step.ifRemovedOrFails && (
                   <div className="bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
-                    <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                    <div className="text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
                       <AlertTriangle className="w-3.5 h-3.5" />
                       <span>اگر این کد نباشد یا خطا بدهد؟</span>
                     </div>
@@ -232,7 +232,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
                 {step.concreteExample && (
                   <div className="bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
-                    <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                    <div className="text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
                       <FlaskConical className="w-3.5 h-3.5" />
                       <span>مثال عینی داده</span>
                     </div>
@@ -242,13 +242,13 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
                 {step.glossary && step.glossary.length > 0 && (
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5 space-y-2">
-                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <div className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
                       <BookOpen className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                       <span>واژه‌نامه ساده این گام</span>
                     </div>
                     <dl className="space-y-1.5">
                       {step.glossary.map((g, gIdx) => (
-                        <div key={`${g.term}-${gIdx}`} className="text-[12px] leading-5">
+                        <div key={`${g.term}-${gIdx}`} className="text-sm leading-6">
                           <dt className="inline font-semibold text-slate-900 dark:text-slate-100 ml-1.5">
                             {g.term}:
                           </dt>
@@ -269,14 +269,14 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
         <div className="p-4 space-y-3 bg-white dark:bg-slate-900">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              <h4 className="text-sm font-semibold text-slate-700 dark:text-slate-200">
                 شرح دقیق و چرایی هر خط کد
               </h4>
-              <span className="text-[11px] font-mono tabular-nums text-sky-700 dark:text-sky-400">
+              <span className="text-xs font-mono tabular-nums text-sky-700 dark:text-sky-400">
                 ({step.lineExplanations.length} خط)
               </span>
             </div>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="text-xs text-slate-500 dark:text-slate-400">
               برای هایلایت شدن در کد روی هر خط کلیک کنید
             </span>
           </div>
@@ -298,30 +298,30 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-[11px] font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
+                      <span className="text-xs font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
                         خط {item.lineNumber}
                       </span>
                       {roleLabel && (
-                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200">
+                        <span className="text-xs font-medium px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200">
                           {roleLabel}
                         </span>
                       )}
                     </div>
                     <code
                       dir="ltr"
-                      className="font-mono text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-900/70 px-1.5 py-0.5 rounded truncate max-w-[70%]"
+                      className="font-mono text-xs text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-900/70 px-1.5 py-0.5 rounded truncate max-w-[70%]"
                     >
                       {item.codeLine.trim()}
                     </code>
                   </div>
-                  <p className="text-[13px] text-slate-800 dark:text-slate-100 leading-7">
+                  <p className="text-sm text-slate-800 dark:text-slate-100 leading-7">
                     <span className="font-semibold text-slate-900 dark:text-white ml-1">
                       چه می‌کند:
                     </span>
                     {item.explanation}
                   </p>
                   {item.why && (
-                    <p className="text-[12.5px] text-slate-600 dark:text-slate-300 leading-6 pt-1.5 border-t border-slate-200/70 dark:border-slate-700/60">
+                    <p className="text-sm text-slate-600 dark:text-slate-300 leading-7 pt-1.5 border-t border-slate-200/70 dark:border-slate-700/60">
                       <span className="font-semibold text-amber-800 dark:text-amber-300 ml-1">
                         چرا لازم است:
                       </span>
@@ -339,7 +339,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
       <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 p-4 space-y-3">
         {/* Spoken Narration Text */}
         <div className="bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg p-3 space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
               <Volume2 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
               <span>روایت صوتی این گام</span>
@@ -351,7 +351,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
               <span>پایان و خروجی عملیات</span>
             )}
           </div>
-          <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed">{step.narration}</p>
+          <p className="text-sm text-slate-800 dark:text-slate-100 leading-7">{step.narration}</p>
         </div>
 
         {audioError && (

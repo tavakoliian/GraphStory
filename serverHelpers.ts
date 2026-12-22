@@ -453,11 +453,26 @@ export function extractFriendlyGeminiError(
   if (
     lower.includes("503") ||
     lower.includes("high demand") ||
-    lower.includes("unavailable")
+    lower.includes("unavailable") ||
+    lower.includes("overloaded")
   ) {
     return {
       status: 503,
       message: "سرویس مدل جمینای موقتاً شلوغ است. لطفاً چند لحظه بعد دوباره تلاش کنید.",
+    };
+  }
+  if (
+    lower.includes("بیش از حد طول کشید") ||
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("deadline_exceeded") ||
+    lower.includes("504")
+  ) {
+    return {
+      status: 504,
+      message: rawMessage.startsWith("دریافت") || rawMessage.startsWith("اتصال")
+        ? rawMessage
+        : `پاسخ‌گویی سرویس جمینای بیش از حد طول کشید. (${rawMessage})`,
     };
   }
   return {
