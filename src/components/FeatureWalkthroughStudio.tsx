@@ -1691,143 +1691,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
               </div>
             )}
 
-            {/* Feature Entry -> Outcome Header Bar */}
-            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
-                      <span>{activeDive ? 'تحلیل عمیق داخلی تابع' : activeFeature.category}</span>
-                      <span aria-hidden="true">·</span>
-                      <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
-                        {activeDive ? activeDive.filePath : activeFeature.entryFile}
-                      </code>
-                    </div>
-                    <h1 className="text-lg font-bold text-slate-900 dark:text-slate-50">
-                      {activeWalkthrough.featureTitle}
-                    </h1>
-                  </div>
-
-                  {(() => {
-                    const assessment = assessWalkthroughPedagogy(activeWalkthrough);
-                    return (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (activeDive) {
-                            void handleStepIntoFunction(activeDive.callee, { forceRefresh: true });
-                          } else {
-                            bypassCacheFeatureRef.current = activeFeature.id;
-                            setReloadNonce((n) => n + 1);
-                          }
-                        }}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium shrink-0 transition-colors cursor-pointer ${
-                          assessment.needsDeeperRefresh
-                            ? 'border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60'
-                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
-                        }`}
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>
-                          {activeDive
-                            ? 'بازتولید تحلیل این تابع'
-                            : assessment.needsDeeperRefresh
-                              ? 'بازتحلیل عمیق‌تر'
-                              : 'بازتولید تحلیل'}
-                        </span>
-                      </button>
-                    );
-                  })()}
-                </div>
-
-                {/* Beginner-first Feature Goal & Everyday Analogy */}
-                {(activeWalkthrough.featureGoal || activeWalkthrough.analogy) && (
-                  <div
-                    data-testid="feature-pedagogy-banner"
-                    className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs"
-                  >
-                    {activeWalkthrough.featureGoal && (
-                      <div className="flex items-start gap-2 rounded-lg border border-sky-200/80 dark:border-sky-800/60 bg-sky-50/60 dark:bg-sky-950/35 px-3 py-2 text-slate-700 dark:text-slate-200 leading-relaxed">
-                        <Target className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="font-semibold text-sky-900 dark:text-sky-200">
-                            این قابلیت چه نیازی را حل می‌کند: 
-                          </span>
-                          <span>{activeWalkthrough.featureGoal}</span>
-                        </div>
-                      </div>
-                    )}
-                    {activeWalkthrough.analogy && (
-                      <div className="flex items-start gap-2 rounded-lg border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/55 dark:bg-amber-950/25 px-3 py-2 text-slate-700 dark:text-slate-200 leading-relaxed">
-                        <Lightbulb className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="font-semibold text-amber-900 dark:text-amber-200">
-                            تشبیه ساده: 
-                          </span>
-                          <span>{activeWalkthrough.analogy}</span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Stepper Buttons with beginner-friendly Persian step titles */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {activeWalkthrough.steps.map((s, idx) => {
-                    const isCurrent = idx === activeStepIndex;
-                    const isDone = idx < activeStepIndex;
-                    const stepLabel = s.title?.trim() || s.symbolName;
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        title={s.symbolName}
-                        onClick={() => handleSelectStep(idx)}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 max-w-[220px] truncate transition-colors cursor-pointer border ${
-                          isCurrent
-                            ? 'bg-sky-600 dark:bg-sky-500 border-sky-600 dark:border-sky-500 text-white dark:text-slate-950'
-                            : isDone
-                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                              : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
-                        }`}
-                      >
-                        <span className="font-mono tabular-nums ml-1">{idx + 1}.</span>
-                        {stepLabel}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Explicit Entry & Completion Summary Strip */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                <div className="flex items-start gap-2 text-slate-700 dark:text-slate-300">
-                  <ArrowDownLeft className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                  <div>
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">ورود درخواست: </span>
-                    <span>{activeWalkthrough.entryPointSummary}</span>
-                  </div>
-                </div>
-                <div className="flex items-start gap-2 text-slate-700 dark:text-slate-300">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                  <div>
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">پایان و نتیجه: </span>
-                    <span>{activeWalkthrough.completionSummary}</span>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            {/* Vertical Flow Stage: Diagram -> Centered Playback Controls -> Source Code */}
+            {/* Vertical Flow Stage: Playback Controls -> Source Code -> Flow Diagram -> Feature Header */}
             <div className="flex flex-col gap-4 w-full min-w-0">
-              <AnimatedFlowGraph
-                walkthrough={activeWalkthrough}
-                activeStepIndex={activeStepIndex}
-                isPlaying={isPlaying}
-                isDark={isDark}
-                onSelectStep={handleSelectStep}
-              />
-
               <WalkthroughPlaybackBar
                 activeStepIndex={activeStepIndex}
                 totalSteps={activeWalkthrough.steps.length}
@@ -1860,6 +1725,141 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                 diveNotice={diveNotice}
                 onDismissDiveNotice={() => setDiveNotice(null)}
               />
+
+              <AnimatedFlowGraph
+                walkthrough={activeWalkthrough}
+                activeStepIndex={activeStepIndex}
+                isPlaying={isPlaying}
+                isDark={isDark}
+                onSelectStep={handleSelectStep}
+              />
+
+              {/* Feature Entry -> Outcome Header Bar */}
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
+                        <span>{activeDive ? 'تحلیل عمیق داخلی تابع' : activeFeature.category}</span>
+                        <span aria-hidden="true">·</span>
+                        <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
+                          {activeDive ? activeDive.filePath : activeFeature.entryFile}
+                        </code>
+                      </div>
+                      <h1 className="text-lg font-bold text-slate-900 dark:text-slate-50">
+                        {activeWalkthrough.featureTitle}
+                      </h1>
+                    </div>
+
+                    {(() => {
+                      const assessment = assessWalkthroughPedagogy(activeWalkthrough);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (activeDive) {
+                              void handleStepIntoFunction(activeDive.callee, { forceRefresh: true });
+                            } else {
+                              bypassCacheFeatureRef.current = activeFeature.id;
+                              setReloadNonce((n) => n + 1);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium shrink-0 transition-colors cursor-pointer ${
+                            assessment.needsDeeperRefresh
+                              ? 'border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>
+                            {activeDive
+                              ? 'بازتولید تحلیل این تابع'
+                              : assessment.needsDeeperRefresh
+                                ? 'بازتحلیل عمیق‌تر'
+                                : 'بازتولید تحلیل'}
+                          </span>
+                        </button>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Beginner-first Feature Goal & Everyday Analogy */}
+                  {(activeWalkthrough.featureGoal || activeWalkthrough.analogy) && (
+                    <div
+                      data-testid="feature-pedagogy-banner"
+                      className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs"
+                    >
+                      {activeWalkthrough.featureGoal && (
+                        <div className="flex items-start gap-2 rounded-lg border border-sky-200/80 dark:border-sky-800/60 bg-sky-50/60 dark:bg-sky-950/35 px-3 py-2 text-slate-700 dark:text-slate-200 leading-relaxed">
+                          <Target className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="font-semibold text-sky-900 dark:text-sky-200">
+                              این قابلیت چه نیازی را حل می‌کند: 
+                            </span>
+                            <span>{activeWalkthrough.featureGoal}</span>
+                          </div>
+                        </div>
+                      )}
+                      {activeWalkthrough.analogy && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/55 dark:bg-amber-950/25 px-3 py-2 text-slate-700 dark:text-slate-200 leading-relaxed">
+                          <Lightbulb className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="font-semibold text-amber-900 dark:text-amber-200">
+                              تشبیه ساده: 
+                            </span>
+                            <span>{activeWalkthrough.analogy}</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Stepper Buttons with beginner-friendly Persian step titles */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeWalkthrough.steps.map((s, idx) => {
+                      const isCurrent = idx === activeStepIndex;
+                      const isDone = idx < activeStepIndex;
+                      const stepLabel = s.title?.trim() || s.symbolName;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          title={s.symbolName}
+                          onClick={() => handleSelectStep(idx)}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 max-w-[220px] truncate transition-colors cursor-pointer border ${
+                            isCurrent
+                              ? 'bg-sky-600 dark:bg-sky-500 border-sky-600 dark:border-sky-500 text-white dark:text-slate-950'
+                              : isDone
+                                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                                : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          <span className="font-mono tabular-nums ml-1">{idx + 1}.</span>
+                          {stepLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Explicit Entry & Completion Summary Strip */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                  <div className="flex items-start gap-2 text-slate-700 dark:text-slate-300">
+                    <ArrowDownLeft className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">ورود درخواست: </span>
+                      <span>{activeWalkthrough.entryPointSummary}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-start gap-2 text-slate-700 dark:text-slate-300">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">پایان و نتیجه: </span>
+                      <span>{activeWalkthrough.completionSummary}</span>
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
           </>
         ) : null}
