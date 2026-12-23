@@ -60,12 +60,12 @@ const CODE_EXTENSIONS = new Set([
 
 // Storing lightweight File handles lets us safely index far larger repositories without
 // reading every file into browser RAM up front; only the 5-6 files needed per feature are read.
-const MAX_FILE_SIZE_BYTES = 450_000;
+export const MAX_FILE_SIZE_BYTES = 1_048_576; // 1 MiB
 const MAX_TOTAL_INDEXED_FILES = 5_000;
 const DROP_TRAVERSAL_CONCURRENCY = 24;
 
-function isReadableSourceFile(filePath: string, size: number): boolean {
-  if (size > MAX_FILE_SIZE_BYTES || size === 0) return false;
+export function isReadableSourceFile(filePath: string, size: number): boolean {
+  if (!Number.isFinite(size) || size > MAX_FILE_SIZE_BYTES || size <= 0) return false;
   if (shouldIgnorePath(filePath)) return false;
   if (filePath.includes('graphify-out/')) return false;
 
@@ -865,6 +865,12 @@ export async function collectFeatureSourceContextAsync(
       if (handleKey) {
         const handle = sourceFileHandles.get(handleKey);
         if (handle) {
+          if (
+            typeof handle.size === 'number' &&
+            (handle.size <= 0 || handle.size > MAX_FILE_SIZE_BYTES)
+          ) {
+            continue;
+          }
           try {
             const text = await handle.text();
             sourceFiles.set(handleKey, text);

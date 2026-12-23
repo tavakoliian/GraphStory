@@ -110,3 +110,71 @@ test('extractSymbolAnchoredLines centers on deep symbol declarations in large fi
   assert.equal(sourceFiles.has('src/unused.ts'), false);
   assert.match(ctx['src/checkout.ts'], /720: export async function handleCheckoutPayment/);
 });
+
+test('MAX_FILE_SIZE_BYTES is 1 MiB and isReadableSourceFile enforces exact boundaries and filters', async () => {
+  const { MAX_FILE_SIZE_BYTES, isReadableSourceFile, collectFeatureSourceContextAsync } =
+    await import('./projectFolderReader');
+
+  assert.equal(MAX_FILE_SIZE_BYTES, 1_048_576);
+  assert.equal(isReadableSourceFile('src/app.ts', 0), false);
+  assert.equal(isReadableSourceFile('src/app.ts', -5), false);
+  assert.equal(isReadableSourceFile('src/app.ts', Number.NaN), false);
+  assert.equal(isReadableSourceFile('src/app.ts', 450_000), true);
+  assert.equal(isReadableSourceFile('src/app.ts', 900_000), true);
+  assert.equal(isReadableSourceFile('src/app.ts', 1_000_000), true);
+  assert.equal(isReadableSourceFile('src/app.ts', 1_048_576), true);
+  assert.equal(isReadableSourceFile('src/app.ts', 1_048_577), false);
+
+  assert.equal(isReadableSourceFile('node_modules/pkg/index.js', 100), false);
+  assert.equal(isReadableSourceFile('graphify-out/graph.html', 100), false);
+  assert.equal(isReadableSourceFile('assets/logo.png', 100), false);
+
+  let oversizedReads = 0;
+  const sourceFiles = new Map<string, string>();
+  const handles = new Map<string, File>([
+    [
+      'src/huge.ts',
+      {
+        size: MAX_FILE_SIZE_BYTES + 1,
+        text: async () => {
+          oversizedReads += 1;
+          return 'export const huge = true;';
+        },
+      } as unknown as File,
+    ],
+    [
+      'src/big-ok.ts',
+      {
+        size: 950_000,
+        text: async () => 'export function bigOk() { return 1; }',
+      } as unknown as File,
+    ],
+  ]);
+
+  const ctx = await collectFeatureSourceContextAsync(
+    [
+      { id: 'n1', label: 'huge', source_file: 'src/huge.ts', community: 0 },
+      { id: 'n2', label: 'bigOk', source_file: 'src/big-ok.ts', community: 0 },
+    ],
+    {
+      id: 'f-size',
+      title: 'تست حجم',
+      summary: '',
+      category: 'هسته',
+      entryNodeId: 'n1',
+      entryFile: 'src/huge.ts',
+      involvedNodeIds: ['n1', 'n2'],
+      involvedFiles: ['src/big-ok.ts'],
+      outcomeSummary: '',
+    },
+    sourceFiles,
+    handles
+  );
+
+  assert.equal(oversizedReads, 0);
+  assert.equal(sourceFiles.has('src/huge.ts'), false);
+  assert.equal(ctx['src/huge.ts'], undefined);
+  assert.equal(sourceFiles.has('src/big-ok.ts'), true);
+  assert.match(ctx['src/big-ok.ts'], /bigOk/);
+});
+

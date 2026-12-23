@@ -262,6 +262,57 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
     });
   }, [layout.spineEdges, layout.width, layout.height, nodeMap]);
 
+  // Precompute context edge geometries with collision-aware staggering so sibling labels never pile up
+  const contextEdgeViews = useMemo(() => {
+    const placedLabels: Array<{ x: number; y: number; w: number }> = spineEdgeViews
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .map((item) => ({ x: item.labelX, y: item.labelY, w: item.pillW }));
+
+    return layout.contextEdges.map((edge) => {
+      const a = nodeMap.get(edge.fromRenderId);
+      const b = nodeMap.get(edge.toRenderId);
+      if (!a || !b) return null;
+
+      const geom = makeStepConnectorPath(a, b);
+      const pillW = estimateEdgeLabelWidth(edge.label);
+      const ctxNode = a.isContext ? a : b;
+      const primaryNode = a.isContext ? b : a;
+      const dirY = ctxNode.y < primaryNode.y ? -1 : 1;
+
+      // Anchor label slightly closer to its own satellite card so parallel edges fan out naturally
+      let labelX = Math.round(ctxNode.x * 0.72 + primaryNode.x * 0.28);
+      const baseGapY = primaryNode.y + dirY * (primaryNode.height / 2 + 44);
+      let labelY = Math.round(baseGapY);
+
+      const candidateOffsets = [0, dirY * 26, dirY * -22, dirY * 50];
+      for (const offset of candidateOffsets) {
+        const testY = Math.round(baseGapY + offset);
+        const collidesLabel = placedLabels.some(
+          (p) => Math.abs(p.y - testY) < 22 && Math.abs(p.x - labelX) < (p.w + pillW) / 2 + 10
+        );
+        const hitsCtxCard = Math.abs(testY - ctxNode.y) < ctxNode.height / 2 + 14;
+        const hitsPrimaryCard = Math.abs(testY - primaryNode.y) < primaryNode.height / 2 + 14;
+        if (!collidesLabel && !hitsCtxCard && !hitsPrimaryCard) {
+          labelY = testY;
+          break;
+        }
+      }
+
+      labelX = Math.max(pillW / 2 + 8, Math.min(layout.width - pillW / 2 - 8, labelX));
+      labelY = Math.max(16, Math.min(layout.height - 16, labelY));
+
+      const isRelatedToHovered =
+        hoveredRenderId === edge.fromRenderId || hoveredRenderId === edge.toRenderId;
+      const isRelatedToActive = edge.anchorStepIndex === activeStepIndex;
+      const emphasize = isRelatedToHovered || isRelatedToActive;
+      if (emphasize) {
+        placedLabels.push({ x: labelX, y: labelY, w: pillW });
+      }
+
+      return { edge, geom, pillW, labelX, labelY, isRelatedToHovered, isRelatedToActive, emphasize };
+    });
+  }, [layout.contextEdges, layout.width, layout.height, nodeMap, spineEdgeViews, hoveredRenderId, activeStepIndex]);
+
   const fitToScreen = () => {
     const next = computeFitTransform(layout.width, layout.height, 0.94);
     setZoom(next.zoom);
@@ -512,82 +563,79 @@ export const AnimatedFlowGraph: React.FC<AnimatedFlowGraphProps> = ({
             transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}
             style={{ transition: isDragging ? 'none' : 'transform 260ms ease-out' }}
           >
-            {/* Outer-track context edges with on-demand Persian label */}
-            {layout.contextEdges.map((edge) => {
-              const a = nodeMap.get(edge.fromRenderId);
-              const b = nodeMap.get(edge.toRenderId);
-              if (!a || !b) return null;
-
-              const isRelatedToHovered =
-                hoveredRenderId === edge.fromRenderId || hoveredRenderId === edge.toRenderId;
-              const isRelatedToActive = edge.anchorStepIndex === activeStepIndex;
-              const emphasize = isRelatedToHovered || isRelatedToActive;
-              const geom = makeStepConnectorPath(a, b);
-              const pillW = estimateEdgeLabelWidth(edge.label);
+            {/* Outer-track context edges (paths first, then non-overlapping labels above) */}
+            {contextEdgeViews.map((item) => {
+              if (!item) return null;
+              const { edge, geom, isRelatedToHovered, isRelatedToActive, emphasize } = item;
 
               return (
-                <g key={edge.id}>
-                  <path
-                    d={geom.d}
-                    fill="none"
+                <path
+                  key={edge.id}
+                  d={geom.d}
+                  fill="none"
+                  stroke={
+                    isRelatedToHovered
+                      ? isDark
+                        ? '#38bdf8'
+                        : '#0284c7'
+                      : isRelatedToActive
+                        ? isDark
+                          ? '#64748b'
+                          : '#94a3b8'
+                        : isDark
+                          ? '#1e293b'
+                          : '#cbd5e1'
+                  }
+                  strokeWidth={emphasize ? 1.6 : 1}
+                  strokeDasharray="4 4"
+                  markerEnd={isRelatedToHovered ? 'url(#arrow-active)' : 'url(#arrow-muted)'}
+                />
+              );
+            })}
+
+            {contextEdgeViews.map((item) => {
+              if (!item || !item.emphasize) return null;
+              const { edge, pillW, labelX, labelY, isRelatedToHovered } = item;
+
+              return (
+                <g key={`${edge.id}-label`} pointerEvents="none">
+                  <rect
+                    x={labelX - pillW / 2}
+                    y={labelY - 10}
+                    width={pillW}
+                    height={20}
+                    rx={5}
+                    fill={isDark ? '#0f172a' : '#ffffff'}
                     stroke={
                       isRelatedToHovered
                         ? isDark
-                          ? '#38bdf8'
-                          : '#0284c7'
-                        : isRelatedToActive
-                          ? isDark
-                            ? '#64748b'
-                            : '#94a3b8'
-                          : isDark
-                            ? '#1e293b'
-                            : '#cbd5e1'
+                          ? '#0369a1'
+                          : '#7dd3fc'
+                        : isDark
+                          ? '#334155'
+                          : '#e2e8f0'
                     }
-                    strokeWidth={emphasize ? 1.6 : 1}
-                    strokeDasharray="4 4"
-                    markerEnd={isRelatedToHovered ? 'url(#arrow-active)' : 'url(#arrow-muted)'}
+                    strokeWidth={1}
+                    opacity={0.98}
                   />
-                  {emphasize && (
-                    <g pointerEvents="none">
-                      <rect
-                        x={geom.labelX - pillW / 2}
-                        y={geom.labelY - 9}
-                        width={pillW}
-                        height={18}
-                        rx={5}
-                        fill={isDark ? '#0f172a' : '#ffffff'}
-                        stroke={
-                          isRelatedToHovered
-                            ? isDark
-                              ? '#0369a1'
-                              : '#7dd3fc'
-                            : isDark
-                              ? '#334155'
-                              : '#e2e8f0'
-                        }
-                        strokeWidth={1}
-                        opacity={0.95}
-                      />
-                      <text
-                        x={geom.labelX}
-                        y={geom.labelY + 3.5}
-                        textAnchor="middle"
-                        direction="rtl"
-                        className="text-[10.5px] font-medium"
-                        fill={
-                          isRelatedToHovered
-                            ? isDark
-                              ? '#7dd3fc'
-                              : '#0369a1'
-                            : isDark
-                              ? '#cbd5e1'
-                              : '#475569'
-                        }
-                      >
-                        {edge.label}
-                      </text>
-                    </g>
-                  )}
+                  <text
+                    x={labelX}
+                    y={labelY + 3.5}
+                    textAnchor="middle"
+                    direction="rtl"
+                    className="text-[10.5px] font-medium"
+                    fill={
+                      isRelatedToHovered
+                        ? isDark
+                          ? '#7dd3fc'
+                          : '#0369a1'
+                        : isDark
+                          ? '#cbd5e1'
+                          : '#475569'
+                    }
+                  >
+                    {edge.label}
+                  </text>
                 </g>
               );
             })}

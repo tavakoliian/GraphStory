@@ -65,12 +65,12 @@ export const PRIMARY_NODE_H = 110;
 export const CONTEXT_NODE_W = 188;
 export const CONTEXT_NODE_H = 54;
 
-const COL_GAP = 334;
-const ROW_GAP = 200;
-const CONTEXT_TRACK_OFFSET_Y = 122;
-const CONTEXT_MIN_DX = 210;
-const PAD_X = 48;
-const PAD_Y = 34;
+const COL_GAP = 430;
+const ROW_GAP = 224;
+const CONTEXT_TRACK_OFFSET_Y = 170;
+const CONTEXT_MIN_DX = 240;
+const PAD_X = 56;
+const PAD_Y = 44;
 
 const HAS_PERSIAN_RE = /[\u0600-\u06FF]/;
 

@@ -14,10 +14,12 @@ import {
 } from 'lucide-react';
 import type { FeatureWalkthrough, WalkthroughPhase } from '../types/graphify';
 import { getLineRoleLabel } from '../utils/explanationQuality';
+import { resolveStepCodeDisplay } from '../utils/codeDisplay';
 
 interface SynchronizedCodePanelProps {
   walkthrough: FeatureWalkthrough;
   hasRealSourceCode: boolean;
+  sourceFiles?: Map<string, string>;
   activeStepIndex: number;
   activeLineNumber: number | null;
   onSelectLine: (lineNumber: number) => void;
@@ -47,13 +49,14 @@ const PHASE_META: Record<
 export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   walkthrough,
   hasRealSourceCode,
+  sourceFiles,
   activeStepIndex,
   activeLineNumber,
   onSelectLine,
 }) => {
   const step = walkthrough.steps[activeStepIndex];
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
-  const [showMentorGuide, setShowMentorGuide] = useState(true);
+  const [showMentorGuide, setShowMentorGuide] = useState(false);
   const lastScrolledFeatureRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -75,7 +78,8 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   const phaseMeta = PHASE_META[step.phase] ?? PHASE_META.execution;
   const PhaseIcon = phaseMeta.Icon;
 
-  const snippetLines = step.codeSnippet.split(/\r?\n/);
+  const resolvedCode = resolveStepCodeDisplay(step, sourceFiles);
+  const snippetLines = resolvedCode.lines;
   const explanationMap = new Map(
     step.lineExplanations.map((le) => [le.lineNumber, le])
   );
@@ -114,7 +118,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
           <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
             <FileCode2 className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
             <code dir="ltr" className="font-mono text-xs text-slate-700 dark:text-slate-300">
-              {step.filePath}:{step.startLine}-{step.endLine}
+              {step.filePath}:{resolvedCode.startLine}-{resolvedCode.endLine}
             </code>
           </div>
         </div>
@@ -122,9 +126,9 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
       {/* Synchronized Code Block (LTR) */}
       <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-        <div dir="ltr" className="bg-slate-950 text-slate-100 p-3.5 font-mono text-[13px] leading-6 overflow-x-auto">
+        <div dir="ltr" className="bg-slate-950 text-slate-100 p-3.5 font-mono text-[13px] leading-6 overflow-x-auto space-y-0.5">
           {snippetLines.map((lineText, idx) => {
-            const lineNum = step.startLine + idx;
+            const lineNum = resolvedCode.startLine + idx;
             const hasExp = explanationMap.has(lineNum);
             const isSelected = activeLineNumber === lineNum;
 
@@ -135,15 +139,19 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                   lineRefs.current[lineNum] = el;
                 }}
                 onClick={() => onSelectLine(lineNum)}
-                className={`flex items-start gap-3 px-2 py-1 rounded transition-colors cursor-pointer ${
+                className={`flex items-start gap-3 px-2.5 py-1 rounded-md border transition-colors cursor-pointer ${
                   isSelected
-                    ? 'bg-sky-500/25 ring-1 ring-sky-400/60'
+                    ? 'bg-sky-500/20 border-sky-400/80 shadow-[inset_0_0_0_1px_rgba(56,189,248,0.18)]'
                     : hasExp
-                      ? 'hover:bg-slate-800/70'
-                      : 'opacity-80 hover:bg-slate-900'
+                      ? 'border-transparent hover:bg-slate-800/70'
+                      : 'border-transparent opacity-85 hover:bg-slate-900'
                 }`}
               >
-                <span className="w-9 text-right select-none text-slate-500 tabular-nums shrink-0">
+                <span
+                  className={`w-9 text-right select-none tabular-nums shrink-0 ${
+                    isSelected ? 'text-sky-300 font-semibold' : 'text-slate-500'
+                  }`}
+                >
                   {lineNum}
                 </span>
                 <pre className="whitespace-pre text-slate-100 flex-1 overflow-visible">
@@ -151,7 +159,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                 </pre>
                 {hasExp && (
                   <span
-                    className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${
+                    className={`w-1.5 h-1.5 rounded-full mt-2 ml-auto shrink-0 ${
                       isSelected ? 'bg-sky-400' : 'bg-slate-600'
                     }`}
                   />

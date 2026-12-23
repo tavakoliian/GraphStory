@@ -93,6 +93,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [activeLineNumber, setActiveLineNumber] = useState<number | null>(null);
+  const [, setSourceFilesVersion] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState(true);
@@ -272,6 +273,17 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         if (persistedKey && !shouldBypassCache) {
           const persisted = await getCachedFeatureWalkthrough(persistedKey);
           if (persisted && !cancelled) {
+            if (bundle.sourceFileHandles && bundle.sourceFileHandles.size > 0) {
+              void collectFeatureSourceContextAsync(
+                persisted.subgraphNodes,
+                activeFeature,
+                bundle.sourceFiles,
+                bundle.sourceFileHandles,
+                { maxFiles: 6, maxTotalChars: 24_000 }
+              ).then(() => {
+                if (!cancelled) setSourceFilesVersion((v) => v + 1);
+              });
+            }
             setWalkthroughCache((prev) => ({ ...prev, [cacheKey]: persisted }));
             setActiveStepIndex(0);
             const firstLine =
@@ -1233,6 +1245,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
               <SynchronizedCodePanel
                 walkthrough={activeWalkthrough}
                 hasRealSourceCode={bundle.hasSourceCode}
+                sourceFiles={bundle.sourceFiles}
                 activeStepIndex={activeStepIndex}
                 activeLineNumber={activeLineNumber}
                 onSelectLine={(lineNum) => setActiveLineNumber(lineNum)}
