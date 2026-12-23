@@ -126,6 +126,7 @@ export function extractCalleesFromStep(params: {
   subgraphNodes: GraphNode[];
   subgraphEdges: GraphEdge[];
   displayedLines?: string[];
+  displayStartLine?: number;
   stackKeys?: Set<string>;
   maxResults?: number;
 }): CalleeTarget[] {
@@ -134,10 +135,12 @@ export function extractCalleesFromStep(params: {
     subgraphNodes,
     subgraphEdges,
     displayedLines = [],
+    displayStartLine,
     stackKeys = new Set<string>(),
     maxResults = 8,
   } = params;
 
+  const baseStartLine = displayStartLine ?? step.startLine ?? 1;
   const currentClean = cleanSymbolName(step.symbolName);
   const nodeMap = new Map(subgraphNodes.map((n) => [n.id, n]));
   const results: CalleeTarget[] = [];
@@ -228,7 +231,7 @@ export function extractCalleesFromStep(params: {
       // Skip common stdlib package calls like fmt.Errorf, json.Marshal, os.Open, time.Now
       if (
         qualifier &&
-        /^(?:fmt|os|io|log|logs|logrus|zap|time|math|json|yaml|http|net|url|path|filepath|strings|bytes|strconv|errors|context|sync|atomic|reflect|regexp|sort|slices|maps|console|JSON|Math|Object|Array|String|Number|Promise|Date|re|sys|json|os|typing|asyncio|logging|datetime)$/i.test(
+        /^(?:fmt|os|io|log|logs|logrus|zap|time|math|json|yaml|http|net|url|path|filepath|strings|bytes|strconv|errors|context|sync|atomic|reflect|regexp|sort|slices|maps|console|JSON|Math|Object|Array|String|Number|Promise|Date|re|sys|typing|asyncio|logging|datetime)$/i.test(
           qualifier
         )
       ) {
@@ -238,7 +241,6 @@ export function extractCalleesFromStep(params: {
       if (GENERIC_SHORT_METHODS.has(callee.toLowerCase()) && !qualifier && !graphNodesByName.has(callee.toLowerCase())) {
         continue;
       }
-      // Avoid matching `if(...)` / `return(...)` already filtered, and avoid type assertions
       const linkedNode = graphNodesByName.get(callee.toLowerCase());
       pushTarget({
         id: linkedNode ? `graph:${linkedNode.id}` : `code:${i}:${callee}`,
@@ -246,7 +248,7 @@ export function extractCalleesFromStep(params: {
         displayName: qualifier ? `${qualifier}.${callee}()` : `${callee}()`,
         sourceFile: linkedNode?.source_file ? normalizePath(linkedNode.source_file) : undefined,
         nodeId: linkedNode?.id,
-        callLine: (step.startLine || 1) + i,
+        callLine: baseStartLine + i,
         source: linkedNode ? 'graph' : 'code',
       });
       if (results.length >= maxResults) return results;
@@ -254,6 +256,137 @@ export function extractCalleesFromStep(params: {
   }
 
   return results;
+}
+
+/**
+ * Maps each displayed 1-based line number to the callable functions/methods invoked on that line.
+ * Enriches calls with exact Graphify target metadata when available so inline red-arrow controls
+ * jump straight to the right file and symbol definition.
+ */
+export function extractLineCalleesMap(params: {
+  step: WalkthroughStep;
+  subgraphNodes: GraphNode[];
+  subgraphEdges: GraphEdge[];
+  displayedLines: string[];
+  displayStartLine: number;
+  stackKeys?: Set<string>;
+  maxPerLine?: number;
+}): Map<number, CalleeTarget[]> {
+  const {
+    step,
+    subgraphNodes,
+    subgraphEdges,
+    displayedLines,
+    displayStartLine,
+    stackKeys = new Set<string>(),
+    maxPerLine = 4,
+  } = params;
+
+  const lineMap = new Map<number, CalleeTarget[]>();
+  if (displayedLines.length === 0) return lineMap;
+
+  const currentClean = cleanSymbolName(step.symbolName);
+  const nodeMap = new Map(subgraphNodes.map((n) => [n.id, n]));
+  const graphTargetsByName = new Map<string, GraphNode>();
+
+  // Prioritize direct outgoing Graphify edges from this step's node
+  for (const edge of subgraphEdges) {
+    if (edge.from !== step.nodeId || edge.label === 'contains') continue;
+    const toNode = nodeMap.get(edge.to);
+    if (!toNode || toNode.id === step.nodeId) continue;
+    const clean = cleanSymbolName(toNode.label);
+    if (!clean || /\.(?:go|ts|tsx|js|jsx|py|rs|java|md|json|yaml|yml)$/i.test(toNode.label ?? '')) {
+      continue;
+    }
+    graphTargetsByName.set(clean.toLowerCase(), toNode);
+  }
+  // Fall back to other subgraph nodes carrying explicit source files
+  for (const n of subgraphNodes) {
+    if (n.id === step.nodeId || !n.source_file) continue;
+    const clean = cleanSymbolName(n.label);
+    if (!clean || graphTargetsByName.has(clean.toLowerCase())) continue;
+    if (/\.(?:go|ts|tsx|js|jsx|py|rs|java|md|json|yaml|yml)$/i.test(n.label ?? '')) continue;
+    graphTargetsByName.set(clean.toLowerCase(), n);
+  }
+
+  const isOnStack = (name: string, filePath?: string) => {
+    const lowerName = name.toLowerCase();
+    if (stackKeys.has(lowerName)) return true;
+    if (filePath) {
+      const norm = normalizePath(filePath).toLowerCase();
+      if (stackKeys.has(`${norm}::${lowerName}`)) return true;
+    }
+    return false;
+  };
+
+  const callRegex = /(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  const DECL_LINE_RE =
+    /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:func\b|function\b|def\b|fn\b|class\b|interface\b|type\b)/;
+
+  for (let i = 0; i < displayedLines.length; i++) {
+    const rawLine = displayedLines[i];
+    if (!rawLine) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*')) {
+      continue;
+    }
+    if (DECL_LINE_RE.test(rawLine)) continue;
+
+    const codeOnly = rawLine
+      .replace(/\/\/.*$/, '')
+      .replace(/#.*$/, '')
+      .replace(/"(?:\\.|[^"\\])*"/g, '""')
+      .replace(/'(?:\\.|[^'\\])*'/g, "''")
+      .replace(/`(?:\\.|[^`\\])*`/g, '``');
+
+    const lineNum = displayStartLine + i;
+    const targets: CalleeTarget[] = [];
+    const seenOnLine = new Set<string>();
+    let match: RegExpExecArray | null;
+    callRegex.lastIndex = 0;
+
+    while ((match = callRegex.exec(codeOnly)) !== null) {
+      const qualifier = match[1];
+      const callee = match[2];
+      if (
+        qualifier &&
+        /^(?:fmt|os|io|log|logs|logrus|zap|time|math|json|yaml|http|net|url|path|filepath|strings|bytes|strconv|errors|context|sync|atomic|reflect|regexp|sort|slices|maps|console|JSON|Math|Object|Array|String|Number|Promise|Date|re|sys|typing|asyncio|logging|datetime)$/i.test(
+          qualifier
+        )
+      ) {
+        continue;
+      }
+      if (!isUsefulCalleeName(callee, currentClean)) continue;
+      const lower = callee.toLowerCase();
+      if (seenOnLine.has(lower)) continue;
+
+      const linkedNode = graphTargetsByName.get(lower);
+      if (GENERIC_SHORT_METHODS.has(lower) && !qualifier && !linkedNode) {
+        continue;
+      }
+      seenOnLine.add(lower);
+
+      const sourceFile = linkedNode?.source_file ? normalizePath(linkedNode.source_file) : undefined;
+      targets.push({
+        id: linkedNode ? `graph:${linkedNode.id}:${lineNum}` : `code:${lineNum}:${callee}`,
+        name: callee,
+        displayName: qualifier ? `${qualifier}.${callee}()` : `${callee}()`,
+        sourceFile,
+        nodeId: linkedNode?.id,
+        callLine: lineNum,
+        source: linkedNode ? 'graph' : 'code',
+        alreadyOnStack: isOnStack(callee, sourceFile),
+      });
+
+      if (targets.length >= maxPerLine) break;
+    }
+
+    if (targets.length > 0) {
+      lineMap.set(lineNum, targets);
+    }
+  }
+
+  return lineMap;
 }
 
 function isPythonFile(filePath: string): boolean {

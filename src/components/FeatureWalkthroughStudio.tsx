@@ -34,6 +34,7 @@ import { resolveStepCodeDisplay } from '../utils/codeDisplay';
 import {
   cleanSymbolName,
   extractCalleesFromStep,
+  extractLineCalleesMap,
   resolveCalleeDefinitionAsync,
   type CalleeTarget,
 } from '../utils/functionLookup';
@@ -70,6 +71,8 @@ interface DrillParentSnapshot {
   startLine: number;
   endLine: number;
   cacheKey: string;
+  savedAudioTime: number;
+  wasPlayingBeforeDive: boolean;
 }
 
 interface ActiveDiveState {
@@ -346,8 +349,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
   const activeStep = activeWalkthrough?.steps[activeStepIndex] ?? null;
 
-  const activeStepCallees = useMemo<CalleeTarget[]>(() => {
-    if (!activeWalkthrough || !activeStep) return [];
+  const drillStackKeys = useMemo<Set<string>>(() => {
     const stackKeys = new Set<string>();
     for (const parent of drillParents) {
       const clean = cleanSymbolName(parent.symbolName).toLowerCase();
@@ -367,24 +369,45 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         }
       }
     }
-    const currentClean = cleanSymbolName(activeStep.symbolName).toLowerCase();
-    if (currentClean) {
-      stackKeys.add(currentClean);
-      if (activeStep.filePath) {
-        stackKeys.add(`${normalizeLookupPath(activeStep.filePath)}::${currentClean}`);
+    if (activeStep) {
+      const currentClean = cleanSymbolName(activeStep.symbolName).toLowerCase();
+      if (currentClean) {
+        stackKeys.add(currentClean);
+        if (activeStep.filePath) {
+          stackKeys.add(`${normalizeLookupPath(activeStep.filePath)}::${currentClean}`);
+        }
       }
     }
+    return stackKeys;
+  }, [drillParents, activeDive, activeStep]);
 
+  const activeStepCallees = useMemo<CalleeTarget[]>(() => {
+    if (!activeWalkthrough || !activeStep) return [];
     const displayed = resolveStepCodeDisplay(activeStep, bundle.sourceFiles);
     return extractCalleesFromStep({
       step: activeStep,
       subgraphNodes: activeWalkthrough.subgraphNodes ?? [],
       subgraphEdges: activeWalkthrough.subgraphEdges ?? [],
       displayedLines: displayed.lines,
-      stackKeys,
+      displayStartLine: displayed.startLine,
+      stackKeys: drillStackKeys,
       maxResults: 8,
     });
-  }, [activeWalkthrough, activeStep, drillParents, activeDive, bundle.sourceFiles]);
+  }, [activeWalkthrough, activeStep, drillStackKeys, bundle.sourceFiles]);
+
+  const activeLineCallees = useMemo<Map<number, CalleeTarget[]>>(() => {
+    if (!activeWalkthrough || !activeStep) return new Map();
+    const displayed = resolveStepCodeDisplay(activeStep, bundle.sourceFiles);
+    return extractLineCalleesMap({
+      step: activeStep,
+      subgraphNodes: activeWalkthrough.subgraphNodes ?? [],
+      subgraphEdges: activeWalkthrough.subgraphEdges ?? [],
+      displayedLines: displayed.lines,
+      displayStartLine: displayed.startLine,
+      stackKeys: drillStackKeys,
+      maxPerLine: 4,
+    });
+  }, [activeWalkthrough, activeStep, drillStackKeys, bundle.sourceFiles]);
 
   // Cleanup audio URLs and pending dive requests on unmount
   useEffect(() => {
@@ -630,9 +653,17 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     setIsLoadingAudio(false);
   };
 
-  const playStepNarration = async (stepIdx: number) => {
-    if (!activeWalkthrough) return;
-    const step = activeWalkthrough.steps[stepIdx];
+  const playStepNarration = async (
+    stepIdx: number,
+    options?: {
+      walkthroughOverride?: FeatureWalkthrough;
+      startTime?: number;
+      preserveLineNumber?: number | null;
+    }
+  ) => {
+    const targetWalkthrough = options?.walkthroughOverride ?? activeWalkthrough;
+    if (!targetWalkthrough) return;
+    const step = targetWalkthrough.steps[stepIdx];
     if (!step) return;
 
     const mySession = ++playSessionRef.current;
@@ -641,11 +672,14 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     audioRef.current?.pause();
     setAudioError(null);
     setActiveStepIndex(stepIdx);
-    const defaultLine = step.lineExplanations[0]?.lineNumber ?? step.startLine;
+    const defaultLine =
+      options?.preserveLineNumber !== undefined && options.preserveLineNumber !== null
+        ? options.preserveLineNumber
+        : (step.lineExplanations[0]?.lineNumber ?? step.startLine);
     setActiveLineNumber(defaultLine);
 
     const activeVoice = resolveVoiceForProvider(voice, providerConfig.provider);
-    const cacheKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${activeWalkthrough.featureId}:${stepIdx}:${activeVoice}:${hashNarration(step.narration ?? '')}`;
+    const cacheKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${targetWalkthrough.featureId}:${stepIdx}:${activeVoice}:${hashNarration(step.narration ?? '')}`;
     let url = audioUrlCacheRef.current[cacheKey];
 
     if (!url) {
@@ -717,12 +751,33 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
 
     audio.onended = () => {
       if (mySession !== playSessionRef.current) return;
-      if (autoAdvanceRef.current && stepIdx + 1 < activeWalkthrough.steps.length) {
-        playStepNarration(stepIdx + 1);
+      if (autoAdvanceRef.current && stepIdx + 1 < targetWalkthrough.steps.length) {
+        void playStepNarration(stepIdx + 1, { walkthroughOverride: targetWalkthrough });
       } else {
         setIsPlaying(false);
       }
     };
+
+    const seekTarget = options?.startTime ?? 0;
+    if (seekTarget > 0) {
+      const applySeek = () => {
+        if (mySession !== playSessionRef.current) return;
+        const maxSeek =
+          Number.isFinite(audio.duration) && audio.duration > 0.2
+            ? Math.max(0, audio.duration - 0.15)
+            : seekTarget;
+        try {
+          audio.currentTime = Math.min(seekTarget, maxSeek);
+        } catch {
+          // Ignore seek errors on unseekable media
+        }
+      };
+      if (audio.readyState >= 1) {
+        applySeek();
+      } else {
+        audio.addEventListener('loadedmetadata', applySeek, { once: true });
+      }
+    }
 
     try {
       setIsPlaying(true);
@@ -787,26 +842,17 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     const forceRefresh = Boolean(options?.forceRefresh);
     if (!forceRefresh && (callee.alreadyOnStack || drillParents.length >= MAX_DRILL_DEPTH)) return;
 
-    stopAudio();
+    const savedAudioTime =
+      audioRef.current && Number.isFinite(audioRef.current.currentTime)
+        ? audioRef.current.currentTime
+        : 0;
+    const wasPlayingBeforeDive = isPlaying;
+
     setDiveNotice(null);
     setDiveError(null);
     diveAbortRef.current?.abort();
     const controller = new AbortController();
     diveAbortRef.current = controller;
-
-    setIsDiving(true);
-    setDivingTargetName(callee.displayName);
-    const activeProviderLabel =
-      providerConfig.provider === 'openai'
-        ? 'OpenAI'
-        : providerConfig.provider === 'anthropic'
-          ? 'Anthropic'
-          : 'Gemini';
-    setDiveProgress({
-      ...INITIAL_FEATURE_PROGRESS,
-      providerLabel: activeProviderLabel,
-      model: providerConfig.model,
-    });
 
     try {
       const body = await resolveCalleeDefinitionAsync({
@@ -828,6 +874,21 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         );
         return;
       }
+
+      stopAudio();
+      setIsDiving(true);
+      setDivingTargetName(callee.displayName);
+      const activeProviderLabel =
+        providerConfig.provider === 'openai'
+          ? 'OpenAI'
+          : providerConfig.provider === 'anthropic'
+            ? 'Anthropic'
+            : 'Gemini';
+      setDiveProgress({
+        ...INITIAL_FEATURE_PROGRESS,
+        providerLabel: activeProviderLabel,
+        model: providerConfig.model,
+      });
 
       // Ensure code viewer re-reads newly loaded files from bundle.sourceFiles
       setSourceFilesVersion((v) => v + 1);
@@ -997,6 +1058,8 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             startLine: activeDive?.startLine ?? activeStep.startLine,
             endLine: activeDive?.endLine ?? activeStep.endLine,
             cacheKey: activeDive?.cacheKey ?? getWalkthroughCacheKey(activeFeature.id),
+            savedAudioTime,
+            wasPlayingBeforeDive,
           },
         ]);
       }
@@ -1020,6 +1083,14 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         resolvedDive.steps[0]?.startLine ??
         body.startLine;
       setActiveLineNumber(firstLine);
+
+      // Automatically start generating and playing narration + animation for the inner function
+      if (resolvedDive.steps.length > 0) {
+        void playStepNarration(0, {
+          walkthroughOverride: resolvedDive,
+          preserveLineNumber: firstLine,
+        });
+      }
     } catch (err) {
       if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
         return;
@@ -1039,8 +1110,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     }
   };
 
-  const handleDrillBack = () => {
-    if (drillParents.length === 0) return;
+  const restoreParentSnapshot = (parent: DrillParentSnapshot, nextParents: DrillParentSnapshot[]) => {
     stopAudio();
     diveAbortRef.current?.abort();
     diveAbortRef.current = null;
@@ -1050,8 +1120,6 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     setDiveNotice(null);
     setDiveError(null);
 
-    const nextParents = drillParents.slice(0, -1);
-    const parent = drillParents[drillParents.length - 1];
     setDrillParents(nextParents);
     if (nextParents.length === 0) {
       setActiveDive(null);
@@ -1075,60 +1143,33 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     }
     setActiveStepIndex(parent.stepIndex);
     setActiveLineNumber(parent.lineNumber);
+
+    // Resume narration seamlessly from the exact saved timestamp/step in the caller
+    if (parent.wasPlayingBeforeDive || parent.savedAudioTime > 0) {
+      void playStepNarration(parent.stepIndex, {
+        walkthroughOverride: parent.walkthrough,
+        startTime: parent.savedAudioTime,
+        preserveLineNumber: parent.lineNumber,
+      });
+    }
+  };
+
+  const handleDrillBack = () => {
+    if (drillParents.length === 0) return;
+    restoreParentSnapshot(
+      drillParents[drillParents.length - 1],
+      drillParents.slice(0, -1)
+    );
   };
 
   const handleJumpToDrillIndex = (targetIdx: number) => {
     if (targetIdx < 0) {
       if (drillParents.length === 0) return;
-      stopAudio();
-      diveAbortRef.current?.abort();
-      diveAbortRef.current = null;
-      setIsDiving(false);
-      setDivingTargetName(null);
-      setDiveProgress(null);
-      setDiveNotice(null);
-      setDiveError(null);
-      const rootSnapshot = drillParents[0];
-      setDrillParents([]);
-      setActiveDive(null);
-      setActiveStepIndex(rootSnapshot.stepIndex);
-      setActiveLineNumber(rootSnapshot.lineNumber);
+      restoreParentSnapshot(drillParents[0], []);
       return;
     }
     if (targetIdx >= drillParents.length) return;
-    stopAudio();
-    diveAbortRef.current?.abort();
-    diveAbortRef.current = null;
-    setIsDiving(false);
-    setDivingTargetName(null);
-    setDiveProgress(null);
-    setDiveNotice(null);
-    setDiveError(null);
-    const target = drillParents[targetIdx];
-    const nextParents = drillParents.slice(0, targetIdx);
-    setDrillParents(nextParents);
-    if (nextParents.length === 0) {
-      setActiveDive(null);
-    } else {
-      setActiveDive({
-        label: target.label,
-        filePath: target.filePath,
-        symbolName: target.symbolName,
-        startLine: target.startLine,
-        endLine: target.endLine,
-        walkthrough: target.walkthrough,
-        cacheKey: target.cacheKey,
-        callee: {
-          id: `restore:${target.filePath}:${target.symbolName}`,
-          name: cleanSymbolName(target.symbolName) || target.symbolName,
-          displayName: target.label,
-          sourceFile: target.filePath,
-          source: 'graph',
-        },
-      });
-    }
-    setActiveStepIndex(target.stepIndex);
-    setActiveLineNumber(target.lineNumber);
+    restoreParentSnapshot(drillParents[targetIdx], drillParents.slice(0, targetIdx));
   };
 
   const handleDiscoverMoreFeatures = async () => {
@@ -1657,15 +1698,6 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                     {activeDive.filePath}:{activeDive.startLine}-{activeDive.endLine}
                   </span>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={handleDrillBack}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-sky-300 dark:border-sky-700 text-sky-900 dark:text-sky-200 hover:bg-sky-100/70 dark:hover:bg-sky-900/60 text-xs font-semibold transition-colors cursor-pointer shrink-0"
-                >
-                  <ArrowRight className="w-3.5 h-3.5" />
-                  <span>بازگشت به تابع قبلی</span>
-                </button>
               </nav>
             )}
 
@@ -1717,7 +1749,11 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                 activeLineNumber={activeLineNumber}
                 onSelectLine={(lineNum) => setActiveLineNumber(lineNum)}
                 callees={activeStepCallees}
+                lineCallees={activeLineCallees}
                 onStepIntoFunction={(callee) => void handleStepIntoFunction(callee)}
+                canGoBack={drillParents.length > 0}
+                onGoBack={handleDrillBack}
+                backLabel={drillParents[drillParents.length - 1]?.label}
                 isDiving={isDiving}
                 divingTargetName={divingTargetName}
                 drillDepth={drillParents.length}

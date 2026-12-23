@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   cleanSymbolName,
   extractCalleesFromStep,
+  extractLineCalleesMap,
   findFunctionDefinitionInText,
   resolveCalleeDefinitionAsync,
 } from './functionLookup';
@@ -151,4 +152,66 @@ test('resolveCalleeDefinitionAsync finds sibling Go package file definitions laz
   assert.equal(body.filePath, 'pkg/compose/scheduler.go');
   assert.equal(body.startLine, 2);
   assert.match(body.codeWithLineNumbers, /startTicker/);
+});
+
+test('extractLineCalleesMap maps exact displayed line numbers, enriches graph targets, and captures multiple calls per line', () => {
+  const displayedLines = [
+    '// Execute coordinates startup.',
+    'func (s *composeService) Execute(ctx context.Context) error {',
+    '  fmt.Println("starting create()")',
+    '  if err := s.create(ctx, buildPlan(ctx)); err != nil {',
+    '    return err',
+    '  }',
+    '  return registerJobs(ctx)',
+    '}',
+  ];
+
+  const lineMap = extractLineCalleesMap({
+    step: {
+      stepIndex: 0,
+      phase: 'entry',
+      nodeId: 'n1',
+      title: 'Execute',
+      symbolName: '(*composeService).Execute',
+      filePath: 'pkg/compose/executor.go',
+      startLine: 11,
+      endLine: 18,
+      codeSnippet: displayedLines.join('\n'),
+      lineExplanations: [],
+      narration: 'test',
+    },
+    subgraphNodes: [
+      { id: 'n1', label: '(*composeService).Execute', source_file: 'pkg/compose/executor.go', community: 0 },
+      { id: 'n2', label: '(*composeService).create', source_file: 'pkg/compose/create.go', community: 0 },
+    ],
+    subgraphEdges: [{ from: 'n1', to: 'n2', label: 'calls' }],
+    displayedLines,
+    displayStartLine: 10,
+    stackKeys: new Set(['pkg/compose/create.go::create']),
+  });
+
+  // Comment, declaration, and fmt.Println/string-literal lines must not produce callees
+  assert.equal(lineMap.has(10), false);
+  assert.equal(lineMap.has(11), false);
+  assert.equal(lineMap.has(12), false);
+
+  // Line 13 has both s.create(...) and buildPlan(...)
+  const line13 = lineMap.get(13);
+  assert.ok(line13);
+  assert.equal(line13.length, 2);
+  assert.equal(line13[0].name, 'create');
+  assert.equal(line13[0].source, 'graph');
+  assert.equal(line13[0].sourceFile, 'pkg/compose/create.go');
+  assert.equal(line13[0].alreadyOnStack, true);
+  assert.equal(line13[0].callLine, 13);
+  assert.equal(line13[1].name, 'buildPlan');
+  assert.equal(line13[1].source, 'code');
+  assert.equal(line13[1].callLine, 13);
+
+  // Line 16 has registerJobs(...)
+  const line16 = lineMap.get(16);
+  assert.ok(line16);
+  assert.equal(line16.length, 1);
+  assert.equal(line16[0].name, 'registerJobs');
+  assert.equal(line16[0].callLine, 16);
 });

@@ -17,6 +17,8 @@ import {
   CornerDownLeft,
   Loader2,
   X,
+  ArrowDown,
+  ArrowRight,
 } from 'lucide-react';
 import type { FeatureWalkthrough, WalkthroughPhase } from '../types/graphify';
 import type { CalleeTarget } from '../utils/functionLookup';
@@ -31,7 +33,11 @@ interface SynchronizedCodePanelProps {
   activeLineNumber: number | null;
   onSelectLine: (lineNumber: number) => void;
   callees?: CalleeTarget[];
+  lineCallees?: Map<number, CalleeTarget[]>;
   onStepIntoFunction?: (callee: CalleeTarget) => void;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
+  backLabel?: string;
   isDiving?: boolean;
   divingTargetName?: string | null;
   drillDepth?: number;
@@ -69,7 +75,11 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   activeLineNumber,
   onSelectLine,
   callees = [],
+  lineCallees,
   onStepIntoFunction,
+  canGoBack = false,
+  onGoBack,
+  backLabel,
   isDiving = false,
   divingTargetName = null,
   drillDepth = 0,
@@ -80,8 +90,27 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   const step = walkthrough.steps[activeStepIndex];
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [showMentorGuide, setShowMentorGuide] = useState(false);
+  const [openPickerLine, setOpenPickerLine] = useState<number | null>(null);
   const lastScrolledFeatureRef = useRef<string | null>(null);
   const atMaxDepth = drillDepth >= maxDrillDepth;
+
+  useEffect(() => {
+    setOpenPickerLine(null);
+  }, [walkthrough.featureId, activeStepIndex]);
+
+  useEffect(() => {
+    if (openPickerLine === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPickerLine(null);
+    };
+    const onDocClick = () => setOpenPickerLine(null);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('click', onDocClick);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('click', onDocClick);
+    };
+  }, [openPickerLine]);
 
   useEffect(() => {
     // Do not auto-scroll the outer window when initially loading or switching features
@@ -143,6 +172,20 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">{step.title}</h3>
+
+          {canGoBack && onGoBack && (
+            <button
+              type="button"
+              data-testid="code-panel-back-btn"
+              onClick={onGoBack}
+              title={backLabel ? `بازگشت به ${backLabel} و ادامه صوت` : 'بازگشت به کد قبلی و ادامه صوت'}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-rose-300 dark:border-rose-700/80 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-800 dark:text-rose-200 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+              <span>{backLabel ? `بازگشت به ${backLabel}` : 'بازگشت به کد قبلی'}</span>
+            </button>
+          )}
+
           <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
             <FileCode2 className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
             <code dir="ltr" className="font-mono text-xs text-slate-700 dark:text-slate-300">
@@ -159,6 +202,13 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
             const lineNum = resolvedCode.startLine + idx;
             const hasExp = explanationMap.has(lineNum);
             const isSelected = activeLineNumber === lineNum;
+            const lineTargets = onStepIntoFunction ? (lineCallees?.get(lineNum) ?? []) : [];
+            const hasLineTargets = lineTargets.length > 0;
+            const allTargetsOnStack =
+              hasLineTargets && lineTargets.every((t) => Boolean(t.alreadyOnStack));
+            const arrowDisabled = isDiving || atMaxDepth || allTargetsOnStack;
+            const singleTarget = lineTargets.length === 1 ? lineTargets[0] : null;
+            const isPickerOpen = openPickerLine === lineNum;
 
             return (
               <div
@@ -167,7 +217,7 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                   lineRefs.current[lineNum] = el;
                 }}
                 onClick={() => onSelectLine(lineNum)}
-                className={`flex items-start gap-3 px-2.5 py-1 rounded-md border transition-colors cursor-pointer ${
+                className={`relative flex items-start gap-2.5 px-2.5 py-1 rounded-md border transition-colors cursor-pointer ${
                   isSelected
                     ? 'bg-sky-500/20 border-sky-400/80 shadow-[inset_0_0_0_1px_rgba(56,189,248,0.18)]'
                     : hasExp
@@ -185,12 +235,114 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                 <pre className="whitespace-pre text-slate-100 flex-1 overflow-visible">
                   {lineText || ' '}
                 </pre>
-                {hasExp && (
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full mt-2 ml-auto shrink-0 ${
-                      isSelected ? 'bg-sky-400' : 'bg-slate-600'
+                <div className="flex items-center gap-1.5 ml-auto shrink-0 pt-0.5">
+                  {hasLineTargets && onStepIntoFunction && (
+                    <button
+                      type="button"
+                      data-testid={`line-step-into-${lineNum}`}
+                      disabled={arrowDisabled}
+                      aria-label={
+                        singleTarget
+                          ? `ورود به تابع ${singleTarget.displayName}`
+                          : `انتخاب تابع در خط ${lineNum}`
+                      }
+                      aria-expanded={lineTargets.length > 1 ? isPickerOpen : undefined}
+                      title={
+                        allTargetsOnStack
+                          ? 'این تابع در مسیر فعلی باز است'
+                          : atMaxDepth
+                            ? `حداکثر عمق پیمایش (${maxDrillDepth} سطح)`
+                            : singleTarget
+                              ? singleTarget.sourceFile
+                                ? `ورود به ${singleTarget.displayName} (${singleTarget.sourceFile})`
+                                : `ورود به بدنه ${singleTarget.displayName}`
+                              : `انتخاب تابع/متد برای ورود (${lineTargets.map((t) => t.displayName).join(', ')})`
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (singleTarget) {
+                          setOpenPickerLine(null);
+                          onStepIntoFunction(singleTarget);
+                        } else {
+                          setOpenPickerLine((prev) => (prev === lineNum ? null : lineNum));
+                        }
+                      }}
+                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border transition-colors ${
+                        arrowDisabled
+                          ? 'border-slate-700 bg-slate-800/70 text-slate-500 cursor-not-allowed'
+                          : 'border-rose-500/70 bg-rose-600/25 hover:bg-rose-600/45 text-rose-400 hover:text-rose-200 cursor-pointer'
+                      }`}
+                    >
+                      <ArrowDown className="w-3.5 h-3.5 stroke-[2.5]" />
+                      {lineTargets.length > 1 && (
+                        <span className="text-[10px] font-mono tabular-nums leading-none">
+                          {lineTargets.length}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  {hasExp && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isSelected ? 'bg-sky-400' : 'bg-slate-600'
+                      }`}
+                    />
+                  )}
+                </div>
+
+                {isPickerOpen && lineTargets.length > 1 && onStepIntoFunction && (
+                  <div
+                    dir="rtl"
+                    data-testid={`line-step-into-picker-${lineNum}`}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute right-2 z-30 min-w-[220px] rounded-lg border border-slate-700 bg-slate-900 shadow-xl p-1.5 space-y-1 ${
+                      idx >= snippetLines.length - 2 && snippetLines.length >= 3
+                        ? 'bottom-full mb-1'
+                        : 'top-full mt-1'
                     }`}
-                  />
+                  >
+                    <div className="px-2 py-1 text-[11px] font-semibold text-slate-300 border-b border-slate-800">
+                      ورود به کدام تابع؟
+                    </div>
+                    {lineTargets.map((target) => {
+                      const targetDisabled =
+                        isDiving || atMaxDepth || Boolean(target.alreadyOnStack);
+                      const fileBase = target.sourceFile
+                        ? target.sourceFile.split('/').pop()
+                        : undefined;
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          disabled={targetDisabled}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenPickerLine(null);
+                            onStepIntoFunction(target);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-xs transition-colors ${
+                            targetDisabled
+                              ? 'text-slate-500 cursor-not-allowed'
+                              : 'text-slate-100 hover:bg-rose-600/25 hover:text-rose-200 cursor-pointer'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <ArrowDown className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                            <code dir="ltr" className="font-mono text-[11px] truncate">
+                              {target.displayName}
+                            </code>
+                          </span>
+                          {target.alreadyOnStack ? (
+                            <span className="text-[10px] text-amber-400 shrink-0">باز است</span>
+                          ) : fileBase ? (
+                            <span dir="ltr" className="text-[10px] font-mono text-slate-400 shrink-0">
+                              {fileBase}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             );
