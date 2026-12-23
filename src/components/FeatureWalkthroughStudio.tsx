@@ -746,7 +746,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             <div
               role="group"
               aria-label="فیلتر دسته‌بندی قابلیت‌ها"
-              className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1.5 min-w-0 thin-scrollbar-x"
+              className="flex flex-nowrap items-center gap-1.5 w-full max-w-full overflow-x-auto overflow-y-hidden pb-2 min-w-0 thin-scrollbar-x"
             >
               {categories.map((cat) => (
                 <button
