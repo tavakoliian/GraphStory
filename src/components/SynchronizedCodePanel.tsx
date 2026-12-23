@@ -11,6 +11,9 @@ import {
   BookOpen,
   ChevronDown,
   ChevronUp,
+  LogIn,
+  LogOut,
+  ShieldAlert,
 } from 'lucide-react';
 import type { FeatureWalkthrough, WalkthroughPhase } from '../types/graphify';
 import { getLineRoleLabel } from '../utils/explanationQuality';
@@ -84,7 +87,11 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
     step.lineExplanations.map((le) => [le.lineNumber, le])
   );
   const hasMentorDetails = Boolean(
-    step.whyItExists ||
+    step.inputsDetail ||
+      step.whatItDoes ||
+      step.challengeSolved ||
+      step.outputsDetail ||
+      step.whyItExists ||
       step.ifRemovedOrFails ||
       step.concreteExample ||
       (step.glossary && step.glossary.length > 0)
@@ -194,6 +201,36 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                 data-testid="step-mentor-guide"
                 className="px-4 pb-4 space-y-2.5 text-sm leading-7"
               >
+                {step.inputsDetail && (
+                  <div className="bg-white dark:bg-slate-900 border border-indigo-200/80 dark:border-indigo-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                      <LogIn className="w-3.5 h-3.5" />
+                      <span>ورودی‌های این گام (چه می‌گیرد و از کجا؟)</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.inputsDetail}</p>
+                  </div>
+                )}
+
+                {step.whatItDoes && (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-xs font-semibold text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
+                      <Cpu className="w-3.5 h-3.5" />
+                      <span>این تابع دقیقاً چه کاری انجام می‌دهد؟</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.whatItDoes}</p>
+                  </div>
+                )}
+
+                {step.challengeSolved && (
+                  <div className="bg-white dark:bg-slate-900 border border-violet-200/80 dark:border-violet-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-xs font-semibold text-violet-700 dark:text-violet-300 flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      <span>چه چالشی را حل می‌کند؟</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.challengeSolved}</p>
+                  </div>
+                )}
+
                 {step.whyItExists && (
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5 space-y-1">
                     <div className="text-xs font-semibold text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
@@ -201,6 +238,16 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
                       <span>چرا این بخش وجود دارد؟</span>
                     </div>
                     <p className="text-slate-700 dark:text-slate-200">{step.whyItExists}</p>
+                  </div>
+                )}
+
+                {step.outputsDetail && (
+                  <div className="bg-white dark:bg-slate-900 border border-teal-200/80 dark:border-teal-800/50 rounded-lg px-3.5 py-2.5 space-y-1">
+                    <div className="text-xs font-semibold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>خروجی و اثر جانبی</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200">{step.outputsDetail}</p>
                   </div>
                 )}
 

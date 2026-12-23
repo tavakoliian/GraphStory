@@ -147,6 +147,10 @@ export interface WalkthroughStep {
   edgeKind?: FlowEdgeKind;
   layerKind?: FlowLayerKind;
   ioHint?: string;
+  inputsDetail?: string;
+  whatItDoes?: string;
+  challengeSolved?: string;
+  outputsDetail?: string;
   whyItExists?: string;
   ifRemovedOrFails?: string;
   concreteExample?: string;

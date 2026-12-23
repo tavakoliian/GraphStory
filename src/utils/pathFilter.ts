@@ -41,7 +41,7 @@ const LOW_PRIORITY_NOISE_DIR_RE =
   /(?:^|\/)(?:__tests__|__mocks__|__snapshots__|tests?|specs?|fixtures?|mocks?|seeds?|migrations?|locales?|i18n|translations?|storybook-static|docs?)\//i;
 
 const LOW_PRIORITY_NOISE_FILE_RE =
-  /(?:\.(?:test|spec|stories|story|mock|fixture|min|map|d|generated|gen|pb|g)\.[^/]+$|\.(?:snap|lock)$)/i;
+  /(?:\.(?:test|spec|stories|story|mock|fixture|min|map|d|generated|gen|pb|g)\.[^/]+$|\.(?:snap|lock)$|_test\.go$)/i;
 
 export function normalizePathSlashes(rawPath: string): string {
   return rawPath.replace(/\\/g, '/').replace(/^\/+/, '');

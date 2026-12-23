@@ -65,9 +65,14 @@ test('assessWalkthroughPedagogy distinguishes legacy shallow walkthroughs from r
     steps: [
       {
         ...shallow.steps[0],
+        inputsDetail: 'ایمیل و رمز عبور خام کاربر را از بدنه درخواست HTTP دریافت می‌کند.',
+        whatItDoes: 'ابتدا فرمت ایمیل را بررسی می‌کند، کاربر را در پایگاه داده می‌جوید و سپس هش رمز را با bcrypt مقایسه می‌کند.',
+        challengeSolved: 'از ورود غیرمجاز و حملات timing attack هنگام مقایسه مستقیم رشته‌های رمز جلوگیری می‌کند.',
+        outputsDetail: 'در صورت موفقیت یک توکن JWT امضاشده برمی‌گرداند و در غیر این صورت خطای 401 می‌فرستد.',
         whyItExists: 'برای اطمینان از اینکه درخواست واقعاً از سمت صاحب حساب ارسال شده است.',
         ifRemovedOrFails: 'هر کسی بدون رمز می‌تواند به اطلاعات حساس کاربران دسترسی بگیرد.',
         concreteExample: '{ email: "ali@example.com" } ← بررسی رمز ← صدور توکن ورود',
+        narration: 'این گام ورودی کاربر یعنی ایمیل و رمز عبور را از درخواست ورود دریافت می‌کند و پیش از هر دسترسی دیگر، هویت کاربر را به‌صورت امن می‌سنجد.',
         lineExplanations: [
           {
             lineNumber: 1,
@@ -86,7 +91,11 @@ test('assessWalkthroughPedagogy distinguishes legacy shallow walkthroughs from r
   assert.equal(deepReport.hasFeatureGoal, true);
   assert.equal(deepReport.hasAnalogy, true);
   assert.equal(deepReport.stepsWithWhy, 1);
+  assert.equal(deepReport.stepsWithInputs, 1);
+  assert.equal(deepReport.stepsWithOutputs, 1);
+  assert.equal(deepReport.stepsWithChallenge, 1);
   assert.equal(deepReport.stepsWithFailureImpact, 1);
   assert.equal(deepReport.stepsWithExample, 1);
   assert.equal(deepReport.linesWithWhy, 1);
+  assert.ok(deepReport.avgNarrationLength > 100);
 });

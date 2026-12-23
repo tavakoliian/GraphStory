@@ -1478,9 +1478,9 @@ export async function generateFeatureWalkthroughAcrossProviders(params: {
 
   const featureReasoningLevel: ReasoningLevel =
     execConfig.provider === "openai"
-      ? level === "high"
-        ? "medium"
-        : "low"
+      ? level === "low"
+        ? "low"
+        : "medium"
       : level;
 
   return streamProjectAnalysisAcrossProviders({

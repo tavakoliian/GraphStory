@@ -75,7 +75,7 @@ export function buildAnalysisCacheKey(params: {
   return `v${CACHE_SCHEMA_VERSION}:analysis:${params.fingerprint}:${configSig}`;
 }
 
-const WALKTHROUGH_SCHEMA_VERSION = 2;
+const WALKTHROUGH_SCHEMA_VERSION = 3;
 
 export function buildWalkthroughCacheKey(params: {
   fingerprint: string;

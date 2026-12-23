@@ -72,9 +72,9 @@ export function getExpectedAnalysisDurationSeconds(
 ): number {
   const level = (reasoningLevel || "medium").toLowerCase();
   if (isFeatureWalkthrough) {
-    if (level === "low") return 32;
-    if (level === "high") return 95;
-    return 55;
+    if (level === "low") return 42;
+    if (level === "high") return 120;
+    return 75;
   }
   if (level === "low") return 40;
   if (level === "high") return 130;
@@ -1232,18 +1232,22 @@ export function normalizeFeatureWalkthroughResult(
       const rawLayerKind = typeof s.layerKind === "string" ? s.layerKind.trim() : "";
       const layerKind = validLayerKinds.has(rawLayerKind) ? rawLayerKind : undefined;
 
-      const ioHint = cleanOptStr(s.ioHint, 80);
-      const whyItExists = cleanOptStr(s.whyItExists, 500);
-      const ifRemovedOrFails = cleanOptStr(s.ifRemovedOrFails, 420);
-      const concreteExample = cleanOptStr(s.concreteExample, 380);
+      const ioHint = cleanOptStr(s.ioHint, 160);
+      const inputsDetail = cleanOptStr(s.inputsDetail, 1200);
+      const whatItDoes = cleanOptStr(s.whatItDoes, 1800);
+      const challengeSolved = cleanOptStr(s.challengeSolved, 1200);
+      const outputsDetail = cleanOptStr(s.outputsDetail, 1200);
+      const whyItExists = cleanOptStr(s.whyItExists, 1400);
+      const ifRemovedOrFails = cleanOptStr(s.ifRemovedOrFails, 1200);
+      const concreteExample = cleanOptStr(s.concreteExample, 1200);
 
       const seenTerms = new Set<string>();
       const glossary = Array.isArray(s.glossary)
         ? s.glossary
             .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
             .map((g) => ({
-              term: typeof g.term === "string" ? g.term.trim().slice(0, 60) : "",
-              meaning: typeof g.meaning === "string" ? g.meaning.trim().slice(0, 260) : "",
+              term: typeof g.term === "string" ? g.term.trim().slice(0, 80) : "",
+              meaning: typeof g.meaning === "string" ? g.meaning.trim().slice(0, 500) : "",
             }))
             .filter((g) => g.term.length > 0 && g.meaning.length > 0)
             .filter((g) => {
@@ -1262,7 +1266,7 @@ export function normalizeFeatureWalkthroughResult(
         .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
         .map((e, expIdx) => {
           const parsedLine = toFiniteNumber(e.lineNumber);
-          const why = cleanOptStr(e.why, 400);
+          const why = cleanOptStr(e.why, 900);
           const rawRole = typeof e.role === "string" ? e.role.trim() : "";
           const role = validLineRoles.has(rawRole) ? rawRole : undefined;
           return {
@@ -1308,6 +1312,10 @@ export function normalizeFeatureWalkthroughResult(
         ...(edgeKind ? { edgeKind } : {}),
         ...(layerKind ? { layerKind } : {}),
         ...(ioHint ? { ioHint } : {}),
+        ...(inputsDetail ? { inputsDetail } : {}),
+        ...(whatItDoes ? { whatItDoes } : {}),
+        ...(challengeSolved ? { challengeSolved } : {}),
+        ...(outputsDetail ? { outputsDetail } : {}),
         ...(whyItExists ? { whyItExists } : {}),
         ...(ifRemovedOrFails ? { ifRemovedOrFails } : {}),
         ...(concreteExample ? { concreteExample } : {}),
@@ -1357,8 +1365,8 @@ export function normalizeFeatureWalkthroughResult(
     };
   });
 
-  const featureGoal = cleanOptStr(rawObj.featureGoal, 450);
-  const analogy = cleanOptStr(rawObj.analogy, 320);
+  const featureGoal = cleanOptStr(rawObj.featureGoal, 1000);
+  const analogy = cleanOptStr(rawObj.analogy, 600);
 
   return {
     featureId: typeof rawObj.featureId === "string" ? rawObj.featureId.trim() : "feature",

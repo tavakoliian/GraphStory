@@ -92,7 +92,7 @@ test('cache keys isolate providers, models, reasoning levels, and features', () 
     featureId: 'billing',
   });
   assert.notEqual(w1, w2);
-  assert.match(w1, /^v1-w2:walkthrough:/);
+  assert.match(w1, /^v1-w3:walkthrough:/);
 });
 
 test('IndexedDB cache helpers degrade gracefully when indexedDB is unavailable', async () => {

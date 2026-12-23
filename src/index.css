@@ -73,3 +73,38 @@
     animation: none;
   }
 }
+
+.thin-scrollbar-x {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+html.dark .thin-scrollbar-x {
+  scrollbar-color: #475569 transparent;
+}
+
+.thin-scrollbar-x::-webkit-scrollbar {
+  height: 5px;
+}
+
+.thin-scrollbar-x::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scrollbar-x::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+
+.thin-scrollbar-x::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
+html.dark .thin-scrollbar-x::-webkit-scrollbar-thumb {
+  background-color: #475569;
+}
+
+html.dark .thin-scrollbar-x::-webkit-scrollbar-thumb:hover {
+  background-color: #64748b;
+}
+

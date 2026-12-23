@@ -338,7 +338,7 @@ test('generateFeatureWalkthroughAcrossProviders caps OpenAI reasoning_effort and
     });
 
     assert.equal(seenBody?.['stream'], false);
-    assert.equal(seenBody?.['reasoning_effort'], 'low');
+    assert.equal(seenBody?.['reasoning_effort'], 'medium');
     assert.equal(JSON.parse(result).featureId, 'auth');
   } finally {
     globalThis.fetch = originalFetch;

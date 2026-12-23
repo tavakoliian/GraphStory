@@ -797,6 +797,53 @@ test('mergeWavBuffers locates data chunk past extra LIST subchunk and handles 0x
   assert.deepEqual([...merged.subarray(44)], [1, 2, 3, 4, 5, 6, 7, 8]);
 });
 
+test('normalizeFeatureWalkthroughResult preserves detailed inputs, mechanics, challenge, outputs, and long Persian explanations', () => {
+  const longInputs = 'پارامتر project و serviceName '.repeat(25).trim();
+  const longWhatItDoes = 'ابتدا وابستگی‌ها مرتب و اعتبارسنجی می‌شوند '.repeat(25).trim();
+  const longChallenge = 'جلوگیری از ساخت هم‌زمان دو کانتینر هم‌نام '.repeat(20).trim();
+  const longOutputs = 'شناسه کانتینر و وضعیت نهایی بازگردانده می‌شود '.repeat(20).trim();
+  const longWhy = 'برای حفظ یکپارچگی وضعیت سیستم و جلوگیری از تداخل منابع '.repeat(15).trim();
+  const normalized = normalizeFeatureWalkthroughResult(
+    {
+      featureId: 'compose-create',
+      featureTitle: 'ایجاد سرویس',
+      featureGoal: 'هدف قابلیت '.repeat(60).trim(),
+      steps: [
+        {
+          stepIndex: 1,
+          phase: 'entry',
+          title: 'آماده‌سازی ساخت کانتینر',
+          nodeId: 'n1',
+          ioHint: 'project + options ← container IDs',
+          inputsDetail: longInputs,
+          whatItDoes: longWhatItDoes,
+          challengeSolved: longChallenge,
+          outputsDetail: longOutputs,
+          whyItExists: longWhy,
+          ifRemovedOrFails: longWhy,
+          concreteExample: longInputs,
+          startLine: 1,
+          endLine: 10,
+          codeSnippet: 'func create() {\n}',
+          lineExplanations: [
+            { lineNumber: 1, codeLine: 'func create() {', explanation: 'شروع ساخت', why: longWhy, role: 'call' },
+          ],
+          narration: longWhatItDoes,
+        },
+      ],
+    },
+    [{ id: 'n1' }]
+  );
+  const step = (normalized.steps as Array<Record<string, unknown>>)[0];
+  assert.equal(step.inputsDetail, longInputs);
+  assert.equal(step.whatItDoes, longWhatItDoes);
+  assert.equal(step.challengeSolved, longChallenge);
+  assert.equal(step.outputsDetail, longOutputs);
+  assert.equal(step.whyItExists, longWhy);
+  assert.equal((step.lineExplanations as Array<Record<string, unknown>>)[0].why, longWhy);
+  assert.ok(String(normalized.featureGoal).length > 500);
+});
+
 
 
 

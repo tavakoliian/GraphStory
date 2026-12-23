@@ -307,7 +307,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           activeFeature,
           bundle.sourceFiles,
           bundle.sourceFileHandles,
-          { maxFiles: 5, maxTotalChars: 15_000 }
+          { maxFiles: 6, maxTotalChars: 28_000 }
         );
         if (cancelled) return;
 
@@ -532,7 +532,7 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
             voice: activeVoice,
             providerConfig,
             geminiApiKey: providerConfig.provider === 'gemini' ? geminiApiKey : undefined,
-            style: 'Clear, engaging Persian software walkthrough narrator explaining code step by step',
+            style: 'Patient, thorough senior Persian software architect explaining code logic deeply step by step — clear pacing, natural pauses between inputs, internal mechanics, challenges solved, failure risks, and outputs',
           }),
           signal: controller.signal,
         });
@@ -743,7 +743,11 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           </div>
 
           {categories.length > 2 && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              role="group"
+              aria-label="فیلتر دسته‌بندی قابلیت‌ها"
+              className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1.5 min-w-0 thin-scrollbar-x"
+            >
               {categories.map((cat) => (
                 <button
                   key={cat}
