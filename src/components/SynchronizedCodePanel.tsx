@@ -14,8 +14,12 @@ import {
   LogIn,
   LogOut,
   ShieldAlert,
+  CornerDownLeft,
+  Loader2,
+  X,
 } from 'lucide-react';
 import type { FeatureWalkthrough, WalkthroughPhase } from '../types/graphify';
+import type { CalleeTarget } from '../utils/functionLookup';
 import { getLineRoleLabel } from '../utils/explanationQuality';
 import { resolveStepCodeDisplay } from '../utils/codeDisplay';
 
@@ -26,6 +30,14 @@ interface SynchronizedCodePanelProps {
   activeStepIndex: number;
   activeLineNumber: number | null;
   onSelectLine: (lineNumber: number) => void;
+  callees?: CalleeTarget[];
+  onStepIntoFunction?: (callee: CalleeTarget) => void;
+  isDiving?: boolean;
+  divingTargetName?: string | null;
+  drillDepth?: number;
+  maxDrillDepth?: number;
+  diveNotice?: string | null;
+  onDismissDiveNotice?: () => void;
 }
 
 const PHASE_META: Record<
@@ -56,11 +68,20 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
   activeStepIndex,
   activeLineNumber,
   onSelectLine,
+  callees = [],
+  onStepIntoFunction,
+  isDiving = false,
+  divingTargetName = null,
+  drillDepth = 0,
+  maxDrillDepth = 4,
+  diveNotice = null,
+  onDismissDiveNotice,
 }) => {
   const step = walkthrough.steps[activeStepIndex];
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [showMentorGuide, setShowMentorGuide] = useState(false);
   const lastScrolledFeatureRef = useRef<string | null>(null);
+  const atMaxDepth = drillDepth >= maxDrillDepth;
 
   useEffect(() => {
     // Do not auto-scroll the outer window when initially loading or switching features
@@ -175,6 +196,108 @@ export const SynchronizedCodePanel: React.FC<SynchronizedCodePanelProps> = ({
             );
           })}
         </div>
+
+        {/* Step Into inner functions strip */}
+        {onStepIntoFunction && (callees.length > 0 || diveNotice) && (
+          <div
+            data-testid="step-into-bar"
+            className="px-4 py-2.5 bg-slate-50/90 dark:bg-slate-900/95 border-b border-slate-100 dark:border-slate-800 space-y-2"
+          >
+            {callees.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+                  <CornerDownLeft className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                  <span>ورود به داخل توابع این گام:</span>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  {callees.map((callee) => {
+                    const isCurrentDiveTarget = isDiving && divingTargetName === callee.displayName;
+                    const disabled = isDiving || Boolean(callee.alreadyOnStack) || atMaxDepth;
+                    const fileBase = callee.sourceFile
+                      ? callee.sourceFile.split('/').pop()
+                      : undefined;
+                    const stepFileBase = step.filePath.split('/').pop();
+                    const showFileHint = Boolean(fileBase && fileBase !== stepFileBase);
+                    const disabledReason = callee.alreadyOnStack
+                      ? 'این تابع در مسیر فعلی باز است'
+                      : atMaxDepth
+                        ? `حداکثر عمق پیمایش (${maxDrillDepth} سطح)`
+                        : undefined;
+
+                    return (
+                      <button
+                        key={callee.id}
+                        type="button"
+                        disabled={disabled}
+                        title={
+                          disabledReason ??
+                          (callee.sourceFile
+                            ? `مشاهده و تحلیل بدنه واقعی در ${callee.sourceFile}`
+                            : `جستجو و ورود به بدنه واقعی ${callee.displayName}`)
+                        }
+                        onClick={() => onStepIntoFunction(callee)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors ${
+                          callee.alreadyOnStack
+                            ? 'border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 cursor-not-allowed'
+                            : disabled
+                              ? 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/60 text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                              : 'border-sky-200 dark:border-sky-700/70 bg-white dark:bg-slate-800 text-sky-800 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/60 hover:border-sky-400 dark:hover:border-sky-500 cursor-pointer'
+                        }`}
+                      >
+                        {isCurrentDiveTarget ? (
+                          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        ) : (
+                          <CornerDownLeft className="w-3 h-3 shrink-0" />
+                        )}
+                        <code dir="ltr" className="font-mono text-[11px]">
+                          {callee.displayName}
+                        </code>
+                        {callee.alreadyOnStack ? (
+                          <span className="text-[10px] opacity-80">در مسیر فعلی</span>
+                        ) : showFileHint ? (
+                          <span
+                            dir="ltr"
+                            className="text-[10px] font-mono text-slate-500 dark:text-slate-400"
+                          >
+                            {fileBase}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+                {atMaxDepth && (
+                  <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                    (حداکثر عمق {maxDrillDepth} سطح — برای رفتن به تابع دیگر برگردید)
+                  </span>
+                )}
+              </div>
+            )}
+
+            {diveNotice && (
+              <div
+                role="status"
+                data-testid="step-into-notice"
+                className="flex items-start justify-between gap-2 rounded-lg border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/35 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 leading-relaxed"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>{diveNotice}</span>
+                </div>
+                {onDismissDiveNotice && (
+                  <button
+                    type="button"
+                    onClick={onDismissDiveNotice}
+                    aria-label="بستن پیام"
+                    className="p-0.5 rounded hover:bg-amber-200/60 dark:hover:bg-amber-900/50 text-amber-700 dark:text-amber-300 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Beginner Mentor Guide: Why it exists, failure impact, concrete example, glossary */}
         {hasMentorDetails && (

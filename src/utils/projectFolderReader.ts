@@ -1,4 +1,5 @@
 import type { GraphNode, LoadedProjectBundle, ParsedGraph, ProjectFeature } from '../types/graphify';
+import { cleanSymbolName } from './functionLookup';
 import { parseGraphifyFiles } from './graphifyParser';
 import {
   hasIgnoredDirSegment,
@@ -680,7 +681,11 @@ export function extractSymbolAnchoredLines(
   const cleanSymbols = Array.from(
     new Set(
       symbolNames
-        .map((s) => s.trim())
+        .flatMap((s) => {
+          const trimmed = s.trim();
+          const cleaned = cleanSymbolName(trimmed);
+          return cleaned && cleaned !== trimmed ? [cleaned, trimmed] : [cleaned || trimmed];
+        })
         .filter((s) => s.length >= 3 && !/^[./]/.test(s) && !s.includes('/'))
     )
   ).slice(0, 12);

@@ -12,9 +12,15 @@ import {
   Sparkles,
   Lightbulb,
   Target,
+  ArrowRight,
+  ChevronLeft,
+  CornerDownLeft,
+  X,
 } from 'lucide-react';
 import type {
   FeatureWalkthrough,
+  GraphEdge,
+  GraphNode,
   LoadedProjectBundle,
   ProjectAnalysisResponse,
   ProjectFeature,
@@ -24,6 +30,13 @@ import { buildProjectDigestForAI, extractFeatureSubgraph } from '../utils/graphi
 import { extractDomainKey } from '../utils/featureDiscovery';
 import { assessWalkthroughPedagogy } from '../utils/explanationQuality';
 import { collectFeatureSourceContextAsync } from '../utils/projectFolderReader';
+import { resolveStepCodeDisplay } from '../utils/codeDisplay';
+import {
+  cleanSymbolName,
+  extractCalleesFromStep,
+  resolveCalleeDefinitionAsync,
+  type CalleeTarget,
+} from '../utils/functionLookup';
 import {
   buildWalkthroughCacheKey,
   getCachedFeatureWalkthrough,
@@ -44,6 +57,152 @@ import {
 import { AnimatedFlowGraph } from './AnimatedFlowGraph';
 import { WalkthroughPlaybackBar } from './WalkthroughPlaybackBar';
 import { SynchronizedCodePanel } from './SynchronizedCodePanel';
+
+const MAX_DRILL_DEPTH = 4;
+
+interface DrillParentSnapshot {
+  walkthrough: FeatureWalkthrough;
+  stepIndex: number;
+  lineNumber: number | null;
+  label: string;
+  filePath: string;
+  symbolName: string;
+  startLine: number;
+  endLine: number;
+  cacheKey: string;
+}
+
+interface ActiveDiveState {
+  label: string;
+  filePath: string;
+  symbolName: string;
+  startLine: number;
+  endLine: number;
+  walkthrough: FeatureWalkthrough;
+  cacheKey: string;
+  callee: CalleeTarget;
+  callerSymbol?: string;
+  callerFile?: string;
+  callerNodeId?: string;
+}
+
+function normalizeLookupPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+}
+
+async function runFeatureJobRequest(params: {
+  payload: Record<string, unknown>;
+  signal: AbortSignal;
+  onProgress: (partial: Partial<FeatureAnalysisProgressState>) => void;
+}): Promise<FeatureWalkthrough> {
+  const { payload, signal, onProgress } = params;
+  const encoded = await maybeCompressJsonPayload(JSON.stringify(payload));
+
+  let activeJobId: string | null = null;
+  const cancelRemoteJob = () => {
+    if (activeJobId) {
+      const idToCancel = activeJobId;
+      activeJobId = null;
+      void fetch(`/api/feature-jobs/${encodeURIComponent(idToCancel)}/cancel`, {
+        method: 'POST',
+      }).catch(() => {});
+    }
+  };
+  signal.addEventListener('abort', cancelRemoteJob, { once: true });
+
+  const res = await fetch('/api/feature-jobs', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(encoded.compressed ? { 'Content-Encoding': 'gzip' } : {}),
+    },
+    body: encoded.body as BodyInit,
+    signal,
+  });
+
+  const initData = (await res.json().catch(() => ({}))) as {
+    jobId?: string;
+    error?: string;
+  };
+  if (!res.ok || !initData.jobId) {
+    throw new Error(initData.error || 'خطا در شروع تحلیل مسیر قابلیت');
+  }
+  activeJobId = initData.jobId;
+
+  let resolvedWalkthrough: FeatureWalkthrough | null = null;
+  let consecutivePollErrors = 0;
+  const pollStartedAt = performance.now();
+
+  while (!signal.aborted && performance.now() - pollStartedAt < 8 * 60 * 1_000) {
+    try {
+      const pollRes = await fetch(
+        `/api/feature-jobs/${encodeURIComponent(activeJobId!)}`,
+        {
+          cache: 'no-store',
+          signal,
+        }
+      );
+      if (pollRes.status === 404) {
+        throw new Error('شناسه تحلیل قابلیت منقضی شد. لطفاً دوباره تلاش کنید.');
+      }
+      if (!pollRes.ok) {
+        throw new Error(`POLL_HTTP_${pollRes.status}`);
+      }
+      const jobData = (await pollRes.json()) as {
+        status?: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+        progress?: Partial<FeatureAnalysisProgressState>;
+        result?: FeatureWalkthrough;
+        error?: string;
+      };
+      consecutivePollErrors = 0;
+
+      if (jobData.progress && !signal.aborted) {
+        onProgress(jobData.progress);
+      }
+
+      if (jobData.status === 'done' && jobData.result) {
+        activeJobId = null;
+        resolvedWalkthrough = jobData.result;
+        break;
+      }
+      if (jobData.status === 'error' || jobData.status === 'cancelled') {
+        activeJobId = null;
+        throw new Error(jobData.error || 'خطا در تحلیل مسیر قابلیت');
+      }
+    } catch (pollErr) {
+      if (signal.aborted || (pollErr instanceof Error && pollErr.name === 'AbortError')) {
+        throw pollErr;
+      }
+      const msg = pollErr instanceof Error ? pollErr.message : '';
+      if (
+        msg &&
+        !msg.startsWith('POLL_HTTP_') &&
+        !/failed to fetch|networkerror|load failed|json/i.test(msg)
+      ) {
+        throw pollErr;
+      }
+      consecutivePollErrors += 1;
+      if (consecutivePollErrors >= 6) {
+        throw new Error('ارتباط با سرور برای دریافت مسیر قابلیت قطع شد. لطفاً دوباره تلاش کنید.');
+      }
+    }
+
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 950);
+    });
+  }
+
+  if (activeJobId && !signal.aborted) {
+    cancelRemoteJob();
+    throw new Error('زمان انتظار برای تحلیل این قابلیت به پایان رسید. لطفاً دوباره تلاش کنید.');
+  }
+
+  if (!resolvedWalkthrough) {
+    throw new Error('پاسخ کاملی برای مسیر این قابلیت دریافت نشد.');
+  }
+
+  return resolvedWalkthrough;
+}
 
 function hashNarration(input: string): string {
   let hash = 2166136261;
@@ -101,10 +260,20 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   const [isDiscoveringMore, setIsDiscoveringMore] = useState(false);
   const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
 
+  const [drillParents, setDrillParents] = useState<DrillParentSnapshot[]>([]);
+  const [activeDive, setActiveDive] = useState<ActiveDiveState | null>(null);
+  const [isDiving, setIsDiving] = useState(false);
+  const [divingTargetName, setDivingTargetName] = useState<string | null>(null);
+  const [diveProgress, setDiveProgress] = useState<FeatureAnalysisProgressState | null>(null);
+  const [diveNotice, setDiveNotice] = useState<string | null>(null);
+  const [diveError, setDiveError] = useState<string | null>(null);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlCacheRef = useRef<Record<string, string>>({});
   const playSessionRef = useRef(0);
   const narrationAbortRef = useRef<AbortController | null>(null);
+  const diveAbortRef = useRef<AbortController | null>(null);
+  const diveCacheRef = useRef<Record<string, FeatureWalkthrough>>({});
   const autoAdvanceRef = useRef(autoAdvance);
   autoAdvanceRef.current = autoAdvance;
   const prevProjectRef = useRef<{ bundle: LoadedProjectBundle; projectKey: string }>({
@@ -167,14 +336,61 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
   const walkthroughKeyPrefix = `${providerConfig.provider}:${providerConfig.baseUrl}:${providerConfig.model}`;
   const getWalkthroughCacheKey = (featureId: string) => `${walkthroughKeyPrefix}:${featureId}`;
 
-  const activeWalkthrough: FeatureWalkthrough | null = selectedFeatureId
+  const rootWalkthrough: FeatureWalkthrough | null = selectedFeatureId
     ? walkthroughCache[getWalkthroughCacheKey(selectedFeatureId)] ?? null
     : null;
 
-  // Cleanup audio URLs on unmount
+  const activeWalkthrough: FeatureWalkthrough | null = activeDive
+    ? activeDive.walkthrough
+    : rootWalkthrough;
+
+  const activeStep = activeWalkthrough?.steps[activeStepIndex] ?? null;
+
+  const activeStepCallees = useMemo<CalleeTarget[]>(() => {
+    if (!activeWalkthrough || !activeStep) return [];
+    const stackKeys = new Set<string>();
+    for (const parent of drillParents) {
+      const clean = cleanSymbolName(parent.symbolName).toLowerCase();
+      if (clean) {
+        stackKeys.add(clean);
+        if (parent.filePath) {
+          stackKeys.add(`${normalizeLookupPath(parent.filePath)}::${clean}`);
+        }
+      }
+    }
+    if (activeDive) {
+      const clean = cleanSymbolName(activeDive.symbolName).toLowerCase();
+      if (clean) {
+        stackKeys.add(clean);
+        if (activeDive.filePath) {
+          stackKeys.add(`${normalizeLookupPath(activeDive.filePath)}::${clean}`);
+        }
+      }
+    }
+    const currentClean = cleanSymbolName(activeStep.symbolName).toLowerCase();
+    if (currentClean) {
+      stackKeys.add(currentClean);
+      if (activeStep.filePath) {
+        stackKeys.add(`${normalizeLookupPath(activeStep.filePath)}::${currentClean}`);
+      }
+    }
+
+    const displayed = resolveStepCodeDisplay(activeStep, bundle.sourceFiles);
+    return extractCalleesFromStep({
+      step: activeStep,
+      subgraphNodes: activeWalkthrough.subgraphNodes ?? [],
+      subgraphEdges: activeWalkthrough.subgraphEdges ?? [],
+      displayedLines: displayed.lines,
+      stackKeys,
+      maxResults: 8,
+    });
+  }, [activeWalkthrough, activeStep, drillParents, activeDive, bundle.sourceFiles]);
+
+  // Cleanup audio URLs and pending dive requests on unmount
   useEffect(() => {
     const cacheSnapshot = audioUrlCacheRef.current;
     return () => {
+      diveAbortRef.current?.abort();
       audioRef.current?.pause();
       for (const url of Object.values(cacheSnapshot)) {
         URL.revokeObjectURL(url);
@@ -203,6 +419,16 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     }
     setIsPlaying(false);
     setIsLoadingAudio(false);
+    diveAbortRef.current?.abort();
+    diveAbortRef.current = null;
+    diveCacheRef.current = {};
+    setDrillParents([]);
+    setActiveDive(null);
+    setIsDiving(false);
+    setDivingTargetName(null);
+    setDiveProgress(null);
+    setDiveNotice(null);
+    setDiveError(null);
     setWalkthroughCache({});
     setFeatureError(null);
     setFeatureProgress(null);
@@ -311,133 +537,36 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
         );
         if (cancelled) return;
 
-        const featurePayloadString = JSON.stringify({
-          projectName: bundle.graph.report.projectName || bundle.projectFolderName,
-          feature: activeFeature,
-          subgraphNodes,
-          subgraphEdges,
-          sourceFiles: sourceContext,
-          reasoningLevel,
-          providerConfig,
-        });
-        const encodedFeature = await maybeCompressJsonPayload(featurePayloadString);
-
-        let activeJobId: string | null = null;
-        const cancelRemoteJob = () => {
-          if (activeJobId) {
-            const idToCancel = activeJobId;
-            activeJobId = null;
-            void fetch(`/api/feature-jobs/${encodeURIComponent(idToCancel)}/cancel`, {
-              method: 'POST',
-            }).catch(() => {});
-          }
-        };
-        controller.signal.addEventListener('abort', cancelRemoteJob, { once: true });
-
-        const res = await fetch('/api/feature-jobs', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(encodedFeature.compressed ? { 'Content-Encoding': 'gzip' } : {}),
+        const resolvedWalkthrough = await runFeatureJobRequest({
+          payload: {
+            projectName: bundle.graph.report.projectName || bundle.projectFolderName,
+            feature: activeFeature,
+            subgraphNodes,
+            subgraphEdges,
+            sourceFiles: sourceContext,
+            reasoningLevel,
+            providerConfig,
           },
-          body: encodedFeature.body as BodyInit,
           signal: controller.signal,
+          onProgress: (partial) => {
+            if (cancelled) return;
+            setFeatureProgress((prev) => {
+              const base = prev ?? INITIAL_FEATURE_PROGRESS;
+              const nextPercent = Math.max(
+                base.percent ?? 0,
+                typeof partial.percent === 'number' ? partial.percent : 0
+              );
+              return {
+                ...base,
+                ...partial,
+                percent: nextPercent,
+                discoveredStepTitles: Array.isArray(partial.discoveredStepTitles)
+                  ? partial.discoveredStepTitles
+                  : base.discoveredStepTitles ?? [],
+              };
+            });
+          },
         });
-
-        const initData = (await res.json().catch(() => ({}))) as {
-          jobId?: string;
-          error?: string;
-        };
-        if (!res.ok || !initData.jobId) {
-          throw new Error(initData.error || 'خطا در شروع تحلیل مسیر قابلیت');
-        }
-        activeJobId = initData.jobId;
-
-        let resolvedWalkthrough: FeatureWalkthrough | null = null;
-        let consecutivePollErrors = 0;
-        const pollStartedAt = performance.now();
-
-        while (!cancelled && performance.now() - pollStartedAt < 8 * 60 * 1_000) {
-          try {
-            const pollRes = await fetch(
-              `/api/feature-jobs/${encodeURIComponent(activeJobId!)}`,
-              {
-                cache: 'no-store',
-                signal: controller.signal,
-              }
-            );
-            if (pollRes.status === 404) {
-              throw new Error('شناسه تحلیل قابلیت منقضی شد. لطفاً دوباره تلاش کنید.');
-            }
-            if (!pollRes.ok) {
-              throw new Error(`POLL_HTTP_${pollRes.status}`);
-            }
-            const jobData = (await pollRes.json()) as {
-              status?: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
-              progress?: Partial<FeatureAnalysisProgressState>;
-              result?: FeatureWalkthrough;
-              error?: string;
-            };
-            consecutivePollErrors = 0;
-
-            if (jobData.progress && !cancelled) {
-              setFeatureProgress((prev) => {
-                const base = prev ?? INITIAL_FEATURE_PROGRESS;
-                const nextPercent = Math.max(
-                  base.percent ?? 0,
-                  typeof jobData.progress?.percent === 'number' ? jobData.progress.percent : 0
-                );
-                return {
-                  ...base,
-                  ...jobData.progress,
-                  percent: nextPercent,
-                  discoveredStepTitles: Array.isArray(jobData.progress?.discoveredStepTitles)
-                    ? jobData.progress.discoveredStepTitles
-                    : base.discoveredStepTitles ?? [],
-                };
-              });
-            }
-
-            if (jobData.status === 'done' && jobData.result) {
-              activeJobId = null;
-              resolvedWalkthrough = jobData.result;
-              break;
-            }
-            if (jobData.status === 'error' || jobData.status === 'cancelled') {
-              activeJobId = null;
-              throw new Error(jobData.error || 'خطا در تحلیل مسیر قابلیت');
-            }
-          } catch (pollErr) {
-            if (cancelled || (pollErr instanceof Error && pollErr.name === 'AbortError')) {
-              throw pollErr;
-            }
-            const msg = pollErr instanceof Error ? pollErr.message : '';
-            if (
-              msg &&
-              !msg.startsWith('POLL_HTTP_') &&
-              !/failed to fetch|networkerror|load failed|json/i.test(msg)
-            ) {
-              throw pollErr;
-            }
-            consecutivePollErrors += 1;
-            if (consecutivePollErrors >= 6) {
-              throw new Error('ارتباط با سرور برای دریافت مسیر قابلیت قطع شد. لطفاً دوباره تلاش کنید.');
-            }
-          }
-
-          await new Promise<void>((resolve) => {
-            window.setTimeout(resolve, 950);
-          });
-        }
-
-        if (activeJobId && !cancelled) {
-          cancelRemoteJob();
-          throw new Error('زمان انتظار برای تحلیل این قابلیت به پایان رسید. لطفاً دوباره تلاش کنید.');
-        }
-
-        if (!resolvedWalkthrough) {
-          throw new Error('پاسخ کاملی برای مسیر این قابلیت دریافت نشد.');
-        }
 
         if (!cancelled) {
           setWalkthroughCache((prev) => ({ ...prev, [cacheKey]: resolvedWalkthrough! }));
@@ -626,10 +755,380 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
     }
   };
 
+  const resetDrillState = () => {
+    diveAbortRef.current?.abort();
+    diveAbortRef.current = null;
+    setDrillParents([]);
+    setActiveDive(null);
+    setIsDiving(false);
+    setDivingTargetName(null);
+    setDiveProgress(null);
+    setDiveNotice(null);
+    setDiveError(null);
+  };
+
   const handleFeatureClick = (featureId: string) => {
-    if (featureId === selectedFeatureId) return;
+    if (featureId === selectedFeatureId && !activeDive && drillParents.length === 0) return;
     stopAudio();
+    resetDrillState();
     setSelectedFeatureId(featureId);
+  };
+
+  const handleCancelDive = () => {
+    diveAbortRef.current?.abort();
+    diveAbortRef.current = null;
+    setIsDiving(false);
+    setDivingTargetName(null);
+    setDiveProgress(null);
+  };
+
+  const handleStepIntoFunction = async (callee: CalleeTarget, options?: { forceRefresh?: boolean }) => {
+    if (!activeFeature || !activeWalkthrough || !activeStep) return;
+    const forceRefresh = Boolean(options?.forceRefresh);
+    if (!forceRefresh && (callee.alreadyOnStack || drillParents.length >= MAX_DRILL_DEPTH)) return;
+
+    stopAudio();
+    setDiveNotice(null);
+    setDiveError(null);
+    diveAbortRef.current?.abort();
+    const controller = new AbortController();
+    diveAbortRef.current = controller;
+
+    setIsDiving(true);
+    setDivingTargetName(callee.displayName);
+    const activeProviderLabel =
+      providerConfig.provider === 'openai'
+        ? 'OpenAI'
+        : providerConfig.provider === 'anthropic'
+          ? 'Anthropic'
+          : 'Gemini';
+    setDiveProgress({
+      ...INITIAL_FEATURE_PROGRESS,
+      providerLabel: activeProviderLabel,
+      model: providerConfig.model,
+    });
+
+    try {
+      const body = await resolveCalleeDefinitionAsync({
+        callee,
+        callerFilePath: forceRefresh && activeDive?.callerFile ? activeDive.callerFile : activeStep.filePath,
+        feature: activeFeature,
+        subgraphNodes: activeWalkthrough.subgraphNodes ?? [],
+        sourceFiles: bundle.sourceFiles,
+        sourceFileHandles: bundle.sourceFileHandles,
+        indexedFilePaths: bundle.indexedFilePaths,
+        maxLines: 180,
+      });
+
+      if (controller.signal.aborted) return;
+
+      if (!body) {
+        setDiveNotice(
+          `تعریف واقعی تابع «${callee.displayName}» در فایل‌های این پروژه پیدا نشد (احتمالاً متعلق به کتابخانه خارجی یا interface است).`
+        );
+        return;
+      }
+
+      // Ensure code viewer re-reads newly loaded files from bundle.sourceFiles
+      setSourceFilesVersion((v) => v + 1);
+
+      const diveFeatureId = `fn-dive:${activeFeature.id}:${body.filePath}:${body.symbolName}`;
+      const memCacheKey = `${providerConfig.provider}:${providerConfig.baseUrl}:${providerConfig.model}:${reasoningLevel}:${diveFeatureId}`;
+      const persistedKey = bundle.cacheFingerprint
+        ? buildWalkthroughCacheKey({
+            fingerprint: bundle.cacheFingerprint,
+            provider: providerConfig.provider,
+            baseUrl: providerConfig.baseUrl,
+            model: providerConfig.model,
+            reasoningLevel,
+            featureId: diveFeatureId,
+          })
+        : null;
+
+      let resolvedDive: FeatureWalkthrough | null = null;
+      if (!forceRefresh) {
+        resolvedDive = diveCacheRef.current[memCacheKey] ?? null;
+        if (!resolvedDive && persistedKey) {
+          resolvedDive = await getCachedFeatureWalkthrough(persistedKey);
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (!resolvedDive) {
+        // Build focused subgraph containing target node, caller node, and nodes in the target file
+        const nodeMap = new Map<string, GraphNode>();
+        const targetNodeId = callee.nodeId || `dive:${body.filePath}:${body.symbolName}`;
+        const existingTarget = callee.nodeId
+          ? bundle.graph.nodes.find((n) => n.id === callee.nodeId)
+          : undefined;
+        nodeMap.set(
+          targetNodeId,
+          existingTarget ?? {
+            id: targetNodeId,
+            label: `${body.symbolName}()`,
+            source_file: body.filePath,
+            community: 0,
+            file_type: 'code',
+          }
+        );
+
+        const callerNode = (activeWalkthrough.subgraphNodes ?? []).find(
+          (n) => n.id === activeStep.nodeId
+        );
+        if (callerNode) {
+          nodeMap.set(callerNode.id, callerNode);
+        }
+
+        const normTargetFile = normalizeLookupPath(body.filePath);
+        for (const n of bundle.graph.nodes) {
+          if (nodeMap.size >= 18) break;
+          if (n.source_file && normalizeLookupPath(n.source_file) === normTargetFile) {
+            nodeMap.set(n.id, n);
+          }
+        }
+
+        const diveNodes = Array.from(nodeMap.values());
+        const diveNodeIds = new Set(diveNodes.map((n) => n.id));
+        const diveEdges: GraphEdge[] = bundle.graph.edges
+          .filter(
+            (e) => e.label !== 'contains' && diveNodeIds.has(e.from) && diveNodeIds.has(e.to)
+          )
+          .slice(0, 30);
+
+        const callStackPath = forceRefresh
+          ? [
+              activeFeature.title,
+              ...drillParents.map((p) => p.label),
+              callee.displayName,
+            ]
+          : [
+              activeFeature.title,
+              ...drillParents.map((p) => p.label),
+              ...(activeDive ? [activeDive.label] : []),
+              callee.displayName,
+            ];
+
+        const effectiveCallerSymbol = forceRefresh && activeDive?.callerSymbol ? activeDive.callerSymbol : activeStep.symbolName;
+        const effectiveCallerFile = forceRefresh && activeDive?.callerFile ? activeDive.callerFile : activeStep.filePath;
+
+        const serverResult = await runFeatureJobRequest({
+          payload: {
+            projectName: bundle.graph.report.projectName || bundle.projectFolderName,
+            feature: {
+              ...activeFeature,
+              id: diveFeatureId,
+              title: `درون تابع ${callee.displayName}`,
+              summary: `تحلیل عمیق بدنه واقعی تابع ${body.symbolName} در ${body.filePath} (خطوط ${body.startLine} تا ${body.endLine})`,
+              entryFile: body.filePath,
+              involvedFiles: [body.filePath],
+            },
+            subgraphNodes: diveNodes,
+            subgraphEdges: diveEdges,
+            sourceFiles: { [body.filePath]: body.codeWithLineNumbers },
+            reasoningLevel,
+            providerConfig,
+            diveContext: {
+              symbolName: body.symbolName,
+              filePath: body.filePath,
+              startLine: body.startLine,
+              endLine: body.endLine,
+              callerSymbol: effectiveCallerSymbol,
+              callerFile: effectiveCallerFile,
+              callStackPath,
+            },
+          },
+          signal: controller.signal,
+          onProgress: (partial) => {
+            if (controller.signal.aborted) return;
+            setDiveProgress((prev) => {
+              const base = prev ?? INITIAL_FEATURE_PROGRESS;
+              const nextPercent = Math.max(
+                base.percent ?? 0,
+                typeof partial.percent === 'number' ? partial.percent : 0
+              );
+              return {
+                ...base,
+                ...partial,
+                percent: nextPercent,
+                discoveredStepTitles: Array.isArray(partial.discoveredStepTitles)
+                  ? partial.discoveredStepTitles
+                  : base.discoveredStepTitles ?? [],
+              };
+            });
+          },
+        });
+
+        if (controller.signal.aborted) return;
+
+        resolvedDive = {
+          ...serverResult,
+          featureId: diveFeatureId,
+          subgraphNodes:
+            Array.isArray(serverResult.subgraphNodes) && serverResult.subgraphNodes.length > 0
+              ? serverResult.subgraphNodes
+              : diveNodes,
+          subgraphEdges: Array.isArray(serverResult.subgraphEdges)
+            ? serverResult.subgraphEdges
+            : diveEdges,
+        };
+
+        diveCacheRef.current[memCacheKey] = resolvedDive;
+        if (persistedKey) {
+          void setCachedFeatureWalkthrough(persistedKey, resolvedDive);
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (!forceRefresh) {
+        const currentParentLabel = activeDive
+          ? activeDive.label
+          : `${cleanSymbolName(activeStep.symbolName) || activeStep.symbolName}()`;
+        setDrillParents((prev) => [
+          ...prev,
+          {
+            walkthrough: activeWalkthrough,
+            stepIndex: activeStepIndex,
+            lineNumber: activeLineNumber,
+            label: currentParentLabel,
+            filePath: activeDive?.filePath ?? activeStep.filePath,
+            symbolName: activeDive?.symbolName ?? activeStep.symbolName,
+            startLine: activeDive?.startLine ?? activeStep.startLine,
+            endLine: activeDive?.endLine ?? activeStep.endLine,
+            cacheKey: activeDive?.cacheKey ?? getWalkthroughCacheKey(activeFeature.id),
+          },
+        ]);
+      }
+
+      setActiveDive({
+        label: callee.displayName,
+        filePath: body.filePath,
+        symbolName: body.symbolName,
+        startLine: body.startLine,
+        endLine: body.endLine,
+        walkthrough: resolvedDive,
+        cacheKey: memCacheKey,
+        callee,
+        callerSymbol: activeDive?.callerSymbol ?? activeStep.symbolName,
+        callerFile: activeDive?.callerFile ?? activeStep.filePath,
+        callerNodeId: activeDive?.callerNodeId ?? activeStep.nodeId,
+      });
+      setActiveStepIndex(0);
+      const firstLine =
+        resolvedDive.steps[0]?.lineExplanations[0]?.lineNumber ??
+        resolvedDive.steps[0]?.startLine ??
+        body.startLine;
+      setActiveLineNumber(firstLine);
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      setDiveError(
+        err instanceof Error ? err.message : `خطا در تحلیل بدنه تابع «${callee.displayName}»`
+      );
+    } finally {
+      if (diveAbortRef.current === controller) {
+        diveAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setIsDiving(false);
+        setDivingTargetName(null);
+        setDiveProgress(null);
+      }
+    }
+  };
+
+  const handleDrillBack = () => {
+    if (drillParents.length === 0) return;
+    stopAudio();
+    diveAbortRef.current?.abort();
+    diveAbortRef.current = null;
+    setIsDiving(false);
+    setDivingTargetName(null);
+    setDiveProgress(null);
+    setDiveNotice(null);
+    setDiveError(null);
+
+    const nextParents = drillParents.slice(0, -1);
+    const parent = drillParents[drillParents.length - 1];
+    setDrillParents(nextParents);
+    if (nextParents.length === 0) {
+      setActiveDive(null);
+    } else {
+      setActiveDive({
+        label: parent.label,
+        filePath: parent.filePath,
+        symbolName: parent.symbolName,
+        startLine: parent.startLine,
+        endLine: parent.endLine,
+        walkthrough: parent.walkthrough,
+        cacheKey: parent.cacheKey,
+        callee: {
+          id: `restore:${parent.filePath}:${parent.symbolName}`,
+          name: cleanSymbolName(parent.symbolName) || parent.symbolName,
+          displayName: parent.label,
+          sourceFile: parent.filePath,
+          source: 'graph',
+        },
+      });
+    }
+    setActiveStepIndex(parent.stepIndex);
+    setActiveLineNumber(parent.lineNumber);
+  };
+
+  const handleJumpToDrillIndex = (targetIdx: number) => {
+    if (targetIdx < 0) {
+      if (drillParents.length === 0) return;
+      stopAudio();
+      diveAbortRef.current?.abort();
+      diveAbortRef.current = null;
+      setIsDiving(false);
+      setDivingTargetName(null);
+      setDiveProgress(null);
+      setDiveNotice(null);
+      setDiveError(null);
+      const rootSnapshot = drillParents[0];
+      setDrillParents([]);
+      setActiveDive(null);
+      setActiveStepIndex(rootSnapshot.stepIndex);
+      setActiveLineNumber(rootSnapshot.lineNumber);
+      return;
+    }
+    if (targetIdx >= drillParents.length) return;
+    stopAudio();
+    diveAbortRef.current?.abort();
+    diveAbortRef.current = null;
+    setIsDiving(false);
+    setDivingTargetName(null);
+    setDiveProgress(null);
+    setDiveNotice(null);
+    setDiveError(null);
+    const target = drillParents[targetIdx];
+    const nextParents = drillParents.slice(0, targetIdx);
+    setDrillParents(nextParents);
+    if (nextParents.length === 0) {
+      setActiveDive(null);
+    } else {
+      setActiveDive({
+        label: target.label,
+        filePath: target.filePath,
+        symbolName: target.symbolName,
+        startLine: target.startLine,
+        endLine: target.endLine,
+        walkthrough: target.walkthrough,
+        cacheKey: target.cacheKey,
+        callee: {
+          id: `restore:${target.filePath}:${target.symbolName}`,
+          name: cleanSymbolName(target.symbolName) || target.symbolName,
+          displayName: target.label,
+          sourceFile: target.filePath,
+          source: 'graph',
+        },
+      });
+    }
+    setActiveStepIndex(target.stepIndex);
+    setActiveLineNumber(target.lineNumber);
   };
 
   const handleDiscoverMoreFeatures = async () => {
@@ -857,9 +1356,9 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           <div className="flex-1 flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center text-slate-500 dark:text-slate-400 text-sm">
             برای مشاهده انیمیشن مسیر درخواست و توضیح خط‌به‌خط کد، یک قابلیت را از فهرست انتخاب کنید.
           </div>
-        ) : loadingFeatureId === activeFeature.id ? (
+        ) : loadingFeatureId === activeFeature.id || isDiving ? (
           (() => {
-            const prog = featureProgress ?? {
+            const prog = (isDiving ? diveProgress : featureProgress) ?? {
               ...INITIAL_FEATURE_PROGRESS,
               providerLabel:
                 providerConfig.provider === 'openai'
@@ -924,7 +1423,9 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                         )}
                       </div>
                       <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        ردیابی مسیر کد برای «{activeFeature.title}»
+                        {isDiving && divingTargetName
+                          ? `تحلیل عمیق بدنه داخلی تابع «${divingTargetName}»`
+                          : `ردیابی مسیر کد برای «${activeFeature.title}»`}
                       </p>
                       <p
                         data-testid="feature-stage-label"
@@ -1076,6 +1577,19 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                       </p>
                     </div>
                   )}
+
+                  {isDiving && (
+                    <div className="pt-2 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={handleCancelDive}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" />
+                        <span>انصراف و بازگشت</span>
+                      </button>
+                    </div>
+                  )}
                 </section>
               </div>
             );
@@ -1103,16 +1617,90 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
           </div>
         ) : activeWalkthrough ? (
           <>
+            {/* Call-stack breadcrumb bar when inside a drilled function */}
+            {activeDive && (
+              <nav
+                aria-label="مسیر فراخوانی توابع"
+                data-testid="drill-breadcrumb"
+                className="bg-sky-50/90 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800/70 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
+                  <CornerDownLeft className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <button
+                    type="button"
+                    onClick={() => handleJumpToDrillIndex(-1)}
+                    className="font-medium text-sky-800 dark:text-sky-300 hover:underline cursor-pointer"
+                  >
+                    مسیر اصلی قابلیت
+                  </button>
+                  {drillParents.map((parent, idx) => (
+                    <React.Fragment key={`${parent.filePath}:${parent.symbolName}:${idx}`}>
+                      <ChevronLeft className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToDrillIndex(idx)}
+                        className="font-mono text-sky-800 dark:text-sky-300 hover:underline cursor-pointer"
+                        dir="ltr"
+                      >
+                        {parent.label}
+                      </button>
+                    </React.Fragment>
+                  ))}
+                  <ChevronLeft className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span
+                    dir="ltr"
+                    className="font-mono font-bold text-slate-900 dark:text-slate-100 bg-white/80 dark:bg-slate-900/70 px-2 py-0.5 rounded border border-sky-200 dark:border-sky-700"
+                  >
+                    {activeDive.label}
+                  </span>
+                  <span dir="ltr" className="text-[11px] font-mono text-slate-500 dark:text-slate-400 hidden sm:inline">
+                    {activeDive.filePath}:{activeDive.startLine}-{activeDive.endLine}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleDrillBack}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-sky-300 dark:border-sky-700 text-sky-900 dark:text-sky-200 hover:bg-sky-100/70 dark:hover:bg-sky-900/60 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span>بازگشت به تابع قبلی</span>
+                </button>
+              </nav>
+            )}
+
+            {/* Non-blocking dive error banner (keeps caller walkthrough intact) */}
+            {diveError && (
+              <div
+                role="alert"
+                data-testid="dive-error-banner"
+                className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-xs text-red-900 dark:text-red-200"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <p className="leading-relaxed">{diveError}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDiveError(null)}
+                  aria-label="بستن خطا"
+                  className="p-0.5 rounded hover:bg-red-200/60 dark:hover:bg-red-900/50 text-red-700 dark:text-red-300 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {/* Feature Entry -> Outcome Header Bar */}
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-0.5">
-                      <span>{activeFeature.category}</span>
+                      <span>{activeDive ? 'تحلیل عمیق داخلی تابع' : activeFeature.category}</span>
                       <span aria-hidden="true">·</span>
                       <code dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
-                        {activeFeature.entryFile}
+                        {activeDive ? activeDive.filePath : activeFeature.entryFile}
                       </code>
                     </div>
                     <h1 className="text-lg font-bold text-slate-900 dark:text-slate-50">
@@ -1126,8 +1714,12 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                       <button
                         type="button"
                         onClick={() => {
-                          bypassCacheFeatureRef.current = activeFeature.id;
-                          setReloadNonce((n) => n + 1);
+                          if (activeDive) {
+                            void handleStepIntoFunction(activeDive.callee, { forceRefresh: true });
+                          } else {
+                            bypassCacheFeatureRef.current = activeFeature.id;
+                            setReloadNonce((n) => n + 1);
+                          }
                         }}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium shrink-0 transition-colors cursor-pointer ${
                           assessment.needsDeeperRefresh
@@ -1136,7 +1728,13 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                         }`}
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        <span>{assessment.needsDeeperRefresh ? 'بازتحلیل عمیق‌تر' : 'بازتولید تحلیل'}</span>
+                        <span>
+                          {activeDive
+                            ? 'بازتولید تحلیل این تابع'
+                            : assessment.needsDeeperRefresh
+                              ? 'بازتحلیل عمیق‌تر'
+                              : 'بازتولید تحلیل'}
+                        </span>
                       </button>
                     );
                   })()}
@@ -1253,6 +1851,14 @@ export const FeatureWalkthroughStudio: React.FC<FeatureWalkthroughStudioProps> =
                 activeStepIndex={activeStepIndex}
                 activeLineNumber={activeLineNumber}
                 onSelectLine={(lineNum) => setActiveLineNumber(lineNum)}
+                callees={activeStepCallees}
+                onStepIntoFunction={(callee) => void handleStepIntoFunction(callee)}
+                isDiving={isDiving}
+                divingTargetName={divingTargetName}
+                drillDepth={drillParents.length}
+                maxDrillDepth={MAX_DRILL_DEPTH}
+                diveNotice={diveNotice}
+                onDismissDiveNotice={() => setDiveNotice(null)}
               />
             </div>
           </>

@@ -1360,6 +1360,7 @@ function prepareFeatureAnalysisInput(body: Record<string, unknown>) {
     subgraphEdges,
     sourceFiles,
     reasoningLevel,
+    diveContext,
   } = body;
 
   if (!feature || !Array.isArray(subgraphNodes)) {
@@ -1381,6 +1382,24 @@ function prepareFeatureAnalysisInput(body: Record<string, unknown>) {
   const cleanSourceFiles = sanitized.sourceFiles;
   const hasRealFiles = Object.keys(cleanSourceFiles).length > 0;
 
+  const rawDive =
+    diveContext && typeof diveContext === "object"
+      ? (diveContext as Record<string, unknown>)
+      : null;
+  const isDiveMode = Boolean(
+    rawDive && typeof rawDive.symbolName === "string" && rawDive.symbolName.trim()
+  );
+  const diveSymbol = isDiveMode ? String(rawDive!.symbolName).trim() : "";
+  const diveFile = isDiveMode && typeof rawDive!.filePath === "string" ? rawDive!.filePath.trim() : "";
+  const diveStart = isDiveMode && typeof rawDive!.startLine === "number" ? Math.max(1, Math.floor(rawDive!.startLine)) : 1;
+  const diveEnd = isDiveMode && typeof rawDive!.endLine === "number" ? Math.max(diveStart, Math.floor(rawDive!.endLine)) : diveStart;
+  const diveCallerSymbol = isDiveMode && typeof rawDive!.callerSymbol === "string" ? rawDive!.callerSymbol.trim() : "";
+  const diveCallerFile = isDiveMode && typeof rawDive!.callerFile === "string" ? rawDive!.callerFile.trim() : "";
+  const diveStackPath =
+    isDiveMode && Array.isArray(rawDive!.callStackPath)
+      ? rawDive!.callStackPath.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 8)
+      : [];
+
   const compactNodes = cleanSubgraphNodes.slice(0, 18).map((n: Record<string, unknown>) => ({
     id: n.id,
     label: n.label,
@@ -1396,19 +1415,45 @@ function prepareFeatureAnalysisInput(body: Record<string, unknown>) {
       label: e.label,
     }));
 
-  const stepsTarget =
-    level === "high"
+  const stepsTarget = isDiveMode
+    ? level === "high"
+      ? "۴ تا ۶ گام کاملاً داخلی از بدنه خودِ تابع"
+      : "۳ تا ۵ گام کاملاً داخلی از بدنه خودِ تابع"
+    : level === "high"
       ? "۵ تا ۷ گام بسیار دقیق و کامل"
       : level === "medium"
         ? "۴ تا ۶ گام کامل و موشکافانه"
         : "۳ تا ۵ گام متمرکز و عمیق";
+
+  const headerLines = isDiveMode
+    ? [
+        `حالت بررسی عمیق (ورود به داخل تابع — Step Into):`,
+        `پروژه: ${typeof projectName === "string" && projectName ? projectName : "نامشخص"}`,
+        `تابع هدف: ${diveSymbol} در فایل ${diveFile} (خطوط ${diveStart} تا ${diveEnd})`,
+        diveCallerSymbol
+          ? `فراخوانی‌شده از: ${diveCallerSymbol}${diveCallerFile ? ` (${diveCallerFile})` : ""}`
+          : "",
+        diveStackPath.length > 0 ? `مسیر فراخوانی (Call Stack): ${diveStackPath.join(" ← ")}` : "",
+        `زمینه قابلیت مادر: ${cleanFeature.title ?? ""}`,
+        "",
+        `مأموریت بسیار دقیق: الان کاربر دقیقاً **وارد بدنه واقعی تابع ${diveSymbol}** شده است. به هیچ وجه توضیح سطحی مثل «این تابع X را می‌سازد» یا «این تابع کار Y را زمان‌بندی می‌کند» نده! تمام تمرکزت باید روی **آنچه واقعاً درون خطوط ${diveStart} تا ${diveEnd} این تابع می‌گذرد** باشد.`,
+        `بدنه واقعی تابع ${diveSymbol} را به ${stepsTarget} تقسیم کن:`,
+        "- گام ۱ با phase='entry': امضای تابع، دقیقاً چه ورودی‌ها/پارامترهایی می‌گیرد و چه پیش‌شرط/guardهایی اول تابع چک می‌شود.",
+        "- گام‌های میانی با phase='execution': بلوک‌های واقعی منطق داخل بدنه (حلقه‌ها، شرط‌ها، ساخت ساختارهای داده، قفل/هم‌زمانی، فراخوانی توابع داخلی با ذکر آرگومان‌های ارسالی و مسیر خطاها).",
+        "- گام آخر با phase='completion': مقدار برگشتی، تغییر وضعیت/اثر جانبی واقعی و خطاهایی که ممکن است به فراخواننده برگردند.",
+        `- مهم: در تمام گام‌ها filePath باید '${diveFile}' (یا فایل واقعی مربوط به گره) باشد و startLine/endLine دقیقاً داخل بازه خطوط واقعی ${diveStart} تا ${diveEnd} باشند!`,
+      ]
+    : [
+        `پروژه: ${typeof projectName === "string" && projectName ? projectName : "نامشخص"}`,
+        `قابلیت: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
+        `سطح استدلال (${plan.title}): ${plan.systemHint}`,
+        "",
+        `یک مسیر گام‌به‌گام و موشکافانه از ورود درخواست تا نتیجه نهایی در ${stepsTarget} طراحی کن:`,
+        "- گام ۱ با phase='entry' (ورود درخواست، محل دریافت ورودی‌ها و پیش‌نیازها)، گام‌های میانی با phase='execution' (منطق داخلی، تصمیم‌گیری‌ها، تبدیل داده و تعامل با لایه‌های دیگر به ترتیب دقیق اجرا)، و گام آخر با phase='completion' (خروجی نهایی، ذخیره‌سازی، اثر جانبی و تحویل پاسخ).",
+      ];
+
   const prompt = [
-    `پروژه: ${typeof projectName === "string" && projectName ? projectName : "نامشخص"}`,
-    `قابلیت: ${cleanFeature.title ?? ""} — ${cleanFeature.summary ?? ""}`,
-    `سطح استدلال (${plan.title}): ${plan.systemHint}`,
-    "",
-    `یک مسیر گام‌به‌گام و موشکافانه از ورود درخواست تا نتیجه نهایی در ${stepsTarget} طراحی کن:`,
-    "- گام ۱ با phase='entry' (ورود درخواست، محل دریافت ورودی‌ها و پیش‌نیازها)، گام‌های میانی با phase='execution' (منطق داخلی، تصمیم‌گیری‌ها، تبدیل داده و تعامل با لایه‌های دیگر به ترتیب دقیق اجرا)، و گام آخر با phase='completion' (خروجی نهایی، ذخیره‌سازی، اثر جانبی و تحویل پاسخ).",
+    ...headerLines,
     "",
     "قواعد سخت‌گیرانه آموزشی و روایت‌پردازی عمیق (تخطی از هر مورد ممنوع است):",
     "۱. ممنوعیت مطلق کلی‌گویی و روخوانی نام کد:",
